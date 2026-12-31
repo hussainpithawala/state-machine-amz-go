@@ -378,6 +378,9 @@ func newQueueConfig() *queue.Config {
 		},
 		Concurrency: *concurrency,
 		Queues: map[string]int{
+			// Executions are queued under their state machine ID, and branches
+			// go to the same queue as the parent that dispatches them.
+			smID:       6,
 			"critical": 6,
 			"default":  3,
 			"low":      1,

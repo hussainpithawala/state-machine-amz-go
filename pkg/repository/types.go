@@ -42,6 +42,9 @@ type StateHistory struct {
 	Metadata       map[string]interface{}
 }
 
+// parallelBranchRunning is the only status a parallel branch can change from.
+const parallelBranchRunning = "RUNNING"
+
 // ParallelExecutionRecord represents a single branch in a parallel execution,
 // stored in the parallel_executions join-table.
 type ParallelExecutionRecord struct {
@@ -267,7 +270,8 @@ type Repository interface {
 	// GetParallelExecutions retrieves all branch records for a parallel execution.
 	GetParallelExecutions(ctx context.Context, parallelID string) ([]*ParallelExecutionRecord, error)
 
-	// UpdateParallelBranchStatus updates a branch's status and output.
+	// UpdateParallelBranchStatus moves a RUNNING branch to a final status and
+	// stores its output. A branch that already has a final status is left as is.
 	UpdateParallelBranchStatus(ctx context.Context, parallelID string, branchIndex int, status string, output interface{}) error
 }
 

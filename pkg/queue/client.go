@@ -2,6 +2,7 @@
 package queue
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -56,6 +57,11 @@ func (c *Client) EnqueueExecution(payload *ExecutionTaskPayload, opts ...asynq.O
 	}
 
 	return info, nil
+}
+
+// QueueFromContext returns the queue of the task being processed, if any.
+func QueueFromContext(ctx context.Context) (string, bool) {
+	return asynq.GetQueueName(ctx)
 }
 
 // EnqueueExecutionGroup enqueues multiple execution tasks as a group for

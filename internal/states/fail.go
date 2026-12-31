@@ -85,7 +85,7 @@ func (s *FailState) MarshalJSON() ([]byte, error) {
 	}
 
 	// Add Cause if present
-	if s.HasCause && s.Cause != "" {
+	if s.Cause != "" {
 		result["Cause"] = s.Cause
 	}
 

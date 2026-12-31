@@ -5,8 +5,13 @@ const (
 	StatusRunning   = "RUNNING"
 	StatusSucceeded = "SUCCEEDED"
 	StatusFailed    = "FAILED"
+	StatusAborted   = "ABORTED" // skipped because a FAIL_FAST sibling failed
+
+	// CorrelationReceived marks a parent's correlation as resolved.
+	CorrelationReceived = "RECEIVED"
 
 	ParallelBranchInputKey = "__parallel_branch_meta__"
+	ParallelInputKey       = "__parallel_branch_input__"
 	ParallelCorrelationKey = "parallel_id"
 
 	FailurePolicyWaitForAll = "WAIT_FOR_ALL"
@@ -69,4 +74,19 @@ func WorkerExtractMeta(input interface{}) (*ParallelBranchMeta, bool) {
 	}
 
 	return meta, true
+}
+
+// WorkerExtractInput returns the input the branch's state machine should run
+// with: the Parallel state's input, whatever its JSON type, without the
+// metadata that travels alongside it. Other inputs are returned unchanged.
+func WorkerExtractInput(input interface{}) interface{} {
+	if _, ok := WorkerExtractMeta(input); !ok {
+		return input
+	}
+	return input.(map[string]interface{})[ParallelInputKey]
+}
+
+// CorrelationID identifies the correlation record a parent waits on.
+func CorrelationID(parallelID string) string {
+	return "corr-" + parallelID
 }
