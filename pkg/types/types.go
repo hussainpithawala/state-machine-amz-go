@@ -93,3 +93,41 @@ type ExecutionContext interface {
 }
 
 const TriggerTimeoutBase = "__timeout_trigger__"
+
+// ParallelModeKey is the context key for passing parallel execution mode
+// information to ParallelState.Execute().
+const ParallelModeKey contextKey = "parallel_mode"
+
+// ParallelDispatcher is implemented by the parallel orchestrator and called
+// by ParallelState.executePersistent() to dispatch branches. Defined here
+// to break the import cycle between internal/states and pkg/parallel.
+//
+// PrepareBranches durably records the branches but must not queue them. The
+// returned dispatch function queues them, and is only called once the parent
+// execution has been saved as paused, so that a fast branch can never finish
+// before there is a parent to resume.
+type ParallelDispatcher interface {
+	PrepareBranches(ctx context.Context, parallelID, parentExecID, parentSMID, parentStateName string, branches interface{}, input interface{}, failurePolicy string) (branchExecIDs []string, dispatch func(context.Context) error, err error)
+}
+
+// ParallelResultsKey is the context key under which the parallel orchestrator
+// hands the collected branch results to the parent execution it resumes.
+const ParallelResultsKey contextKey = "parallel_results"
+
+// ParallelResults carries the outcome of a persistent Parallel state's branches.
+type ParallelResults struct {
+	ParallelID string
+	StateName  string
+	Outputs    []interface{} // in branch order
+	Error      string        // non-empty when the Parallel state failed
+}
+
+// ParallelMode carries the infrastructure references needed by
+// ParallelState.Execute() to dispatch branches as persistent queued
+// executions. When absent from context, the express (in-process) path is used.
+type ParallelMode struct {
+	IsPersistent bool
+	ParentExecID string
+	ParentSMID   string
+	Dispatcher   ParallelDispatcher
+}

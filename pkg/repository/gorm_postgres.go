@@ -15,6 +15,12 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+const (
+	orderDESC    = "DESC"
+	orderASC     = "ASC"
+	sortByStatus = "status"
+)
+
 // GormPostgresRepository implements Repository using GORM
 type GormPostgresRepository struct {
 	db     *gorm.DB
@@ -162,6 +168,7 @@ func (r *GormPostgresRepository) Initialize(ctx context.Context) error {
 		{&ExecutionStatisticsModel{}, "execution_statistics"},
 		{&MessageCorrelationModel{}, "message_correlations"},
 		{&LinkedExecutionModel{}, "linked_executions"},
+		{&ParallelExecutionModel{}, "parallel_executions"},
 	}
 
 	for _, table := range tables {
@@ -571,8 +578,20 @@ func (r *GormPostgresRepository) ListExecutions(ctx context.Context, filter *Exe
 		}
 	}
 
-	// Always order by start time descending
-	query = query.Order("start_time DESC")
+	sortColumn := "start_time"
+	if filter != nil {
+		switch filter.SortBy {
+		case "endTime":
+			sortColumn = "end_time"
+		case sortByStatus:
+			sortColumn = sortByStatus
+		}
+	}
+	direction := orderDESC
+	if filter != nil && strings.EqualFold(filter.Order, "asc") {
+		direction = orderASC
+	}
+	query = query.Order(fmt.Sprintf("%s %s", sortColumn, direction))
 
 	var models []ExecutionModel
 	result := query.Find(&models)
@@ -642,6 +661,26 @@ func addFiltersToQuery(filter *ExecutionFilter, query *gorm.DB) *gorm.DB {
 	if !filter.StartBefore.IsZero() {
 		query = query.Where("start_time <= ?", filter.StartBefore)
 	}
+
+	if filter.ExecutionID != "" {
+		query = query.Where("execution_id = ?", filter.ExecutionID)
+	}
+
+	if filter.StateName != "" || filter.StateStatus != "" {
+		existsSQL := "EXISTS (SELECT 1 FROM state_history sh WHERE sh.execution_id = executions.execution_id AND sh.execution_start_time = executions.start_time"
+		var existsArgs []interface{}
+		if filter.StateName != "" {
+			existsSQL += " AND sh.state_name = ?"
+			existsArgs = append(existsArgs, filter.StateName)
+		}
+		if filter.StateStatus != "" {
+			existsSQL += " AND sh.status = ?"
+			existsArgs = append(existsArgs, filter.StateStatus)
+		}
+		existsSQL += ")"
+		query = query.Where(existsSQL, existsArgs...)
+	}
+
 	return query
 }
 
@@ -651,7 +690,7 @@ func (r *GormPostgresRepository) CountExecutions(ctx context.Context, filter *Ex
 
 	// Apply same filters as ListExecutions (without pagination)
 	if filter != nil {
-		addFiltersToQuery(filter, query)
+		query = addFiltersToQuery(filter, query)
 	}
 
 	var count int64
@@ -1168,53 +1207,32 @@ func (r *GormPostgresRepository) ListLinkedExecutions(ctx context.Context, filte
 
 	query := r.db.WithContext(ctx).Table("linked_executions")
 
-	// Join with executions table if we need to filter by source execution status
 	if filter != nil && filter.SourceExecutionStatus != "" {
 		query = query.Joins("INNER JOIN executions ON linked_executions.source_execution_id = executions.execution_id").
 			Where("executions.status = ?", filter.SourceExecutionStatus)
 	}
 
-	// Apply filters
 	if filter != nil {
-		if filter.SourceStateMachineID != "" {
-			query = query.Where("linked_executions.source_state_machine_id = ?", filter.SourceStateMachineID)
-		}
-		if filter.SourceExecutionID != "" {
-			query = query.Where("linked_executions.source_execution_id = ?", filter.SourceExecutionID)
-		}
-		if filter.SourceStateName != "" {
-			query = query.Where("linked_executions.source_state_name = ?", filter.SourceStateName)
-		}
-		if filter.InputTransformerName != "" {
-			query = query.Where("linked_executions.input_transformer_name = ?", filter.InputTransformerName)
-		}
-		if filter.TargetStateMachineName != "" {
-			query = query.Where("linked_executions.target_state_machine_name = ?", filter.TargetStateMachineName)
-		}
-		if filter.TargetExecutionID != "" {
-			query = query.Where("linked_executions.target_execution_id = ?", filter.TargetExecutionID)
-		}
-		if !filter.CreatedAfter.IsZero() {
-			query = query.Where("linked_executions.created_at >= ?", filter.CreatedAfter)
-		}
-		if !filter.CreatedBefore.IsZero() {
-			query = query.Where("linked_executions.created_at <= ?", filter.CreatedBefore)
-		}
-
-		// Apply pagination
-		if filter.Limit > 0 {
-			query = query.Limit(filter.Limit)
-		}
-		if filter.Offset > 0 {
-			query = query.Offset(filter.Offset)
-		}
+		query = r.applyLinkedExecutionFilters(query, filter)
 	}
 
-	// Select linked_executions columns explicitly
 	query = query.Select("linked_executions.*")
 
-	// Order by created_at descending
-	result := query.Order("linked_executions.created_at DESC").Find(&models)
+	leSortColumn := "linked_executions.created_at"
+	if filter != nil {
+		switch filter.SortBy {
+		case "sourceStateMachineId":
+			leSortColumn = "linked_executions.source_state_machine_id"
+		case "targetStateMachineName":
+			leSortColumn = "linked_executions.target_state_machine_name"
+		}
+	}
+	leDirection := orderDESC
+	if filter != nil && strings.EqualFold(filter.Order, "asc") {
+		leDirection = orderASC
+	}
+
+	result := query.Order(fmt.Sprintf("%s %s", leSortColumn, leDirection)).Find(&models)
 	if result.Error != nil {
 		return nil, fmt.Errorf("failed to list linked executions: %w", result.Error)
 	}
@@ -1225,6 +1243,40 @@ func (r *GormPostgresRepository) ListLinkedExecutions(ctx context.Context, filte
 	}
 
 	return records, nil
+}
+
+func (r *GormPostgresRepository) applyLinkedExecutionFilters(query *gorm.DB, filter *LinkedExecutionFilter) *gorm.DB {
+	if filter.SourceStateMachineID != "" {
+		query = query.Where("linked_executions.source_state_machine_id = ?", filter.SourceStateMachineID)
+	}
+	if filter.SourceExecutionID != "" {
+		query = query.Where("linked_executions.source_execution_id = ?", filter.SourceExecutionID)
+	}
+	if filter.SourceStateName != "" {
+		query = query.Where("linked_executions.source_state_name = ?", filter.SourceStateName)
+	}
+	if filter.InputTransformerName != "" {
+		query = query.Where("linked_executions.input_transformer_name = ?", filter.InputTransformerName)
+	}
+	if filter.TargetStateMachineName != "" {
+		query = query.Where("linked_executions.target_state_machine_name = ?", filter.TargetStateMachineName)
+	}
+	if filter.TargetExecutionID != "" {
+		query = query.Where("linked_executions.target_execution_id = ?", filter.TargetExecutionID)
+	}
+	if !filter.CreatedAfter.IsZero() {
+		query = query.Where("linked_executions.created_at >= ?", filter.CreatedAfter)
+	}
+	if !filter.CreatedBefore.IsZero() {
+		query = query.Where("linked_executions.created_at <= ?", filter.CreatedBefore)
+	}
+	if filter.Limit > 0 {
+		query = query.Limit(filter.Limit)
+	}
+	if filter.Offset > 0 {
+		query = query.Offset(filter.Offset)
+	}
+	return query
 }
 
 // CountLinkedExecutions returns the count of linked executions matching the filter
@@ -1288,67 +1340,16 @@ func (r *GormPostgresRepository) ListNonLinkedExecutions(ctx context.Context, ex
 
 	var models []ExecutionModel
 
-	// Wrap with timeout handling for large tables (2M+ rows)
 	err := r.withQueryTimeout(func(tx *gorm.DB) error {
 		query := tx.WithContext(ctx).
 			Table("executions").
 			Select(execColumns)
 
-		// Use NOT IN with a pre-filtered subquery instead of correlated NOT EXISTS.
-		// For large tables (2M+ rows), correlated NOT EXISTS evaluates per-row and can
-		// time out or return empty results. NOT IN lets PostgreSQL materialize the
-		// linked execution IDs once, then do a fast hash/merge anti-join.
 		if linkedExecutionFilter != nil {
-			subQuery := tx.Table("linked_executions").
-				Select("DISTINCT source_execution_id").
-				Where("source_execution_id IS NOT NULL")
-
-			if linkedExecutionFilter.SourceStateMachineID != "" {
-				subQuery = subQuery.Where("source_state_machine_id = ?", linkedExecutionFilter.SourceStateMachineID)
-			}
-			if linkedExecutionFilter.SourceStateName != "" {
-				subQuery = subQuery.Where("source_state_name = ?", linkedExecutionFilter.SourceStateName)
-			}
-			if linkedExecutionFilter.InputTransformerName != "" {
-				subQuery = subQuery.Where("input_transformer_name = ?", linkedExecutionFilter.InputTransformerName)
-			}
-			if linkedExecutionFilter.TargetStateMachineName != "" {
-				subQuery = subQuery.Where("target_state_machine_name = ?", linkedExecutionFilter.TargetStateMachineName)
-			}
-			if linkedExecutionFilter.TargetExecutionID != "" {
-				subQuery = subQuery.Where("target_execution_id = ?", linkedExecutionFilter.TargetExecutionID)
-			}
-			query = query.Where("executions.execution_id NOT IN (?)", subQuery)
+			query = r.applyLinkedExecutionExclusion(tx, query, linkedExecutionFilter)
 		}
 
-		// Apply general execution filters
-		if executionFilter.StateMachineID != "" {
-			query = query.Where("executions.state_machine_id = ?", executionFilter.StateMachineID)
-		}
-		if executionFilter.Status != "" {
-			query = query.Where("executions.status = ?", executionFilter.Status)
-		}
-		if executionFilter.CurrentState != "" {
-			query = query.Where("executions.current_state = ?", executionFilter.CurrentState)
-		}
-		if executionFilter.Name != "" {
-			query = query.Where("executions.name ILIKE ?", "%"+executionFilter.Name+"%")
-		}
-		if !executionFilter.StartAfter.IsZero() {
-			query = query.Where("executions.start_time >= ?", executionFilter.StartAfter)
-		}
-		if !executionFilter.StartBefore.IsZero() {
-			query = query.Where("executions.start_time <= ?", executionFilter.StartBefore)
-		}
-
-		// Apply pagination
-		if executionFilter.Limit > 0 {
-			query = query.Limit(executionFilter.Limit)
-		}
-		if executionFilter.Offset > 0 {
-			query = query.Offset(executionFilter.Offset)
-		}
-
+		query = r.applyExecutionFilters(query, executionFilter)
 		query = query.Order("executions.start_time DESC")
 
 		return query.Find(&models).Error
@@ -1365,6 +1366,57 @@ func (r *GormPostgresRepository) ListNonLinkedExecutions(ctx context.Context, ex
 	}
 
 	return executions, nil
+}
+
+func (r *GormPostgresRepository) applyLinkedExecutionExclusion(tx, query *gorm.DB, filter *LinkedExecutionFilter) *gorm.DB {
+	subQuery := tx.Table("linked_executions").
+		Select("DISTINCT source_execution_id").
+		Where("source_execution_id IS NOT NULL")
+
+	if filter.SourceStateMachineID != "" {
+		subQuery = subQuery.Where("source_state_machine_id = ?", filter.SourceStateMachineID)
+	}
+	if filter.SourceStateName != "" {
+		subQuery = subQuery.Where("source_state_name = ?", filter.SourceStateName)
+	}
+	if filter.InputTransformerName != "" {
+		subQuery = subQuery.Where("input_transformer_name = ?", filter.InputTransformerName)
+	}
+	if filter.TargetStateMachineName != "" {
+		subQuery = subQuery.Where("target_state_machine_name = ?", filter.TargetStateMachineName)
+	}
+	if filter.TargetExecutionID != "" {
+		subQuery = subQuery.Where("target_execution_id = ?", filter.TargetExecutionID)
+	}
+	return query.Where("executions.execution_id NOT IN (?)", subQuery)
+}
+
+func (r *GormPostgresRepository) applyExecutionFilters(query *gorm.DB, filter *ExecutionFilter) *gorm.DB {
+	if filter.StateMachineID != "" {
+		query = query.Where("executions.state_machine_id = ?", filter.StateMachineID)
+	}
+	if filter.Status != "" {
+		query = query.Where("executions.status = ?", filter.Status)
+	}
+	if filter.CurrentState != "" {
+		query = query.Where("executions.current_state = ?", filter.CurrentState)
+	}
+	if filter.Name != "" {
+		query = query.Where("executions.name ILIKE ?", "%"+filter.Name+"%")
+	}
+	if !filter.StartAfter.IsZero() {
+		query = query.Where("executions.start_time >= ?", filter.StartAfter)
+	}
+	if !filter.StartBefore.IsZero() {
+		query = query.Where("executions.start_time <= ?", filter.StartBefore)
+	}
+	if filter.Limit > 0 {
+		query = query.Limit(filter.Limit)
+	}
+	if filter.Offset > 0 {
+		query = query.Offset(filter.Offset)
+	}
+	return query
 }
 
 // ListNonLinkedExecutionsAnyState is a legacy alias for ListNonLinkedExecutions.
@@ -1446,6 +1498,243 @@ func (r *GormPostgresRepository) GetExecutionOutput(ctx context.Context, executi
 	return fromJSONB(stateHistory.Output), nil
 }
 
+// ListStateHistory retrieves paginated state history with cursor support.
+func (r *GormPostgresRepository) ListStateHistory(ctx context.Context, executionID string, afterSequenceNumber *int, limit int, order string) ([]*StateHistoryRecord, int64, error) {
+	if executionID == "" {
+		return nil, 0, fmt.Errorf("execution_id is required")
+	}
+
+	var totalCount int64
+	if err := r.db.WithContext(ctx).Model(&StateHistoryModel{}).Where("execution_id = ?", executionID).Count(&totalCount).Error; err != nil {
+		return nil, 0, fmt.Errorf("failed to count state history: %w", err)
+	}
+
+	dir := orderASC
+	if strings.EqualFold(order, "desc") {
+		dir = orderDESC
+	}
+
+	query := r.db.WithContext(ctx).Where("execution_id = ?", executionID)
+
+	if afterSequenceNumber != nil {
+		query = query.Where("sequence_number > ?", *afterSequenceNumber)
+	}
+
+	query = query.Order(fmt.Sprintf("sequence_number %s", dir))
+
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+
+	var models []StateHistoryModel
+	if err := query.Find(&models).Error; err != nil {
+		return nil, 0, fmt.Errorf("failed to list state history: %w", err)
+	}
+
+	histories := make([]*StateHistoryRecord, len(models))
+	for i := range models {
+		model := models[i]
+		histories[i] = fromStateHistoryModel(&model)
+	}
+
+	return histories, totalCount, nil
+}
+
+// GetDashboardStats returns aggregated dashboard statistics.
+func (r *GormPostgresRepository) GetDashboardStats(ctx context.Context) (*DashboardStats, error) {
+	stats := &DashboardStats{}
+
+	// 1. Status counts (30 days)
+	type statusCountResult struct {
+		Status string
+		Cnt    int64
+	}
+	var scResults []statusCountResult
+	if err := r.db.WithContext(ctx).Raw(`
+		SELECT status, COUNT(*) as cnt
+		FROM executions
+		WHERE start_time >= NOW() - INTERVAL '30 days'
+		GROUP BY status
+		HAVING COUNT(*) > 0
+	`).Scan(&scResults).Error; err != nil {
+		return nil, fmt.Errorf("failed to query status counts: %w", err)
+	}
+	for _, sc := range scResults {
+		stats.StatusCounts = append(stats.StatusCounts, StatusCount{Status: sc.Status, Count: sc.Cnt})
+	}
+
+	// 2. Duration stats (7 days, SUCCEEDED only)
+	type durationResult struct {
+		AvgDur *float64
+		MaxDur *float64
+		MinDur *float64
+	}
+	var dr durationResult
+	if err := r.db.WithContext(ctx).Raw(`
+		SELECT
+			AVG(EXTRACT(EPOCH FROM (end_time - start_time))) as avg_dur,
+			MAX(EXTRACT(EPOCH FROM (end_time - start_time))) as max_dur,
+			MIN(EXTRACT(EPOCH FROM (end_time - start_time))) as min_dur
+		FROM executions
+		WHERE status = 'SUCCEEDED'
+		  AND start_time >= NOW() - INTERVAL '7 days'
+		  AND end_time IS NOT NULL
+	`).Scan(&dr).Error; err != nil {
+		return nil, fmt.Errorf("failed to query duration stats: %w", err)
+	}
+	if dr.AvgDur != nil {
+		stats.DurationStats = &DurationStats{
+			AvgDuration: dr.AvgDur,
+			MaxDuration: dr.MaxDur,
+			MinDuration: dr.MinDur,
+		}
+	}
+
+	// 3. Total executions (30 days)
+	if err := r.db.WithContext(ctx).Raw(`
+		SELECT COUNT(*) FROM executions WHERE start_time >= NOW() - INTERVAL '30 days'
+	`).Scan(&stats.TotalExecutions).Error; err != nil {
+		return nil, fmt.Errorf("failed to count total executions: %w", err)
+	}
+
+	// 4. Recent failures
+	type failureResult struct {
+		ExecutionID    string
+		StateMachineID string
+		Name           string
+		Status         string
+		StartTime      *time.Time
+		CurrentState   string
+		Error          string
+	}
+	var failures []failureResult
+	if err := r.db.WithContext(ctx).Raw(`
+		SELECT execution_id, state_machine_id, name, status, start_time, current_state, error
+		FROM executions
+		WHERE status = 'FAILED'
+		ORDER BY start_time DESC
+		LIMIT 10
+	`).Scan(&failures).Error; err != nil {
+		return nil, fmt.Errorf("failed to query recent failures: %w", err)
+	}
+	for _, f := range failures {
+		stats.RecentFailures = append(stats.RecentFailures, &DashboardFailure{
+			ExecutionID:    f.ExecutionID,
+			StateMachineID: f.StateMachineID,
+			Name:           f.Name,
+			Status:         f.Status,
+			StartTime:      f.StartTime,
+			CurrentState:   f.CurrentState,
+			Error:          f.Error,
+		})
+	}
+
+	// 5. Total state machines (all time)
+	if err := r.db.WithContext(ctx).Raw("SELECT COUNT(*) FROM state_machines").Scan(&stats.TotalStateMachines).Error; err != nil {
+		return nil, fmt.Errorf("failed to count state machines: %w", err)
+	}
+
+	// 6. Timestamp
+	if err := r.db.WithContext(ctx).Raw("SELECT NOW()").Scan(&stats.Timestamp).Error; err != nil {
+		return nil, fmt.Errorf("failed to get timestamp: %w", err)
+	}
+
+	return stats, nil
+}
+
+// GetDistinctStateStatuses returns distinct (state_name, status) pairs from state_history.
+func (r *GormPostgresRepository) GetDistinctStateStatuses(ctx context.Context, stateMachineID string, executionLimit int) ([]*StateStatusPair, error) {
+	var pairs []*StateStatusPair
+	if err := r.db.WithContext(ctx).Raw(`
+		SELECT DISTINCT sh.state_name, sh.status
+		FROM state_history sh
+		WHERE sh.execution_id IN (
+			SELECT execution_id
+			FROM executions
+			WHERE state_machine_id = ?
+			ORDER BY start_time DESC
+			LIMIT ?
+		)
+	`, stateMachineID, executionLimit).Scan(&pairs).Error; err != nil {
+		return nil, fmt.Errorf("failed to query distinct state statuses: %w", err)
+	}
+
+	return pairs, nil
+}
+
+// DeleteLinkedExecutions deletes linked-execution records by IDs or by filter.
+func (r *GormPostgresRepository) DeleteLinkedExecutions(ctx context.Context, ids []string, filter *LinkedExecutionFilter) (deleted int64, deletedIDs []string, err error) {
+	if len(ids) == 0 && (filter == nil || *filter == (LinkedExecutionFilter{})) {
+		return 0, nil, fmt.Errorf("refusing wide delete: both ids and filter are empty")
+	}
+
+	if len(ids) > 0 {
+		result := r.db.WithContext(ctx).Where("id IN ?", ids).Delete(&LinkedExecutionModel{})
+		if result.Error != nil {
+			return 0, nil, fmt.Errorf("failed to delete linked executions by ids: %w", result.Error)
+		}
+		return result.RowsAffected, ids, nil
+	}
+
+	query := addLinkedDeleteFilters(r.db.WithContext(ctx).Table("linked_executions"), filter)
+	result := query.Delete(&LinkedExecutionModel{})
+	if result.Error != nil {
+		return 0, nil, fmt.Errorf("failed to delete linked executions by filter: %w", result.Error)
+	}
+
+	return result.RowsAffected, nil, nil
+}
+
+func addLinkedDeleteFilters(query *gorm.DB, filter *LinkedExecutionFilter) *gorm.DB {
+	if filter.SourceExecutionStatus != "" {
+		query = query.Where("source_execution_id IN (SELECT execution_id FROM executions WHERE status = ?)", filter.SourceExecutionStatus)
+	}
+	if filter.SourceStateMachineID != "" {
+		query = query.Where("source_state_machine_id = ?", filter.SourceStateMachineID)
+	}
+	if filter.SourceExecutionID != "" {
+		query = query.Where("source_execution_id = ?", filter.SourceExecutionID)
+	}
+	if filter.SourceStateName != "" {
+		query = query.Where("source_state_name = ?", filter.SourceStateName)
+	}
+	if filter.InputTransformerName != "" {
+		query = query.Where("input_transformer_name = ?", filter.InputTransformerName)
+	}
+	if filter.TargetStateMachineName != "" {
+		query = query.Where("target_state_machine_name = ?", filter.TargetStateMachineName)
+	}
+	if filter.TargetExecutionID != "" {
+		query = query.Where("target_execution_id = ?", filter.TargetExecutionID)
+	}
+	if !filter.CreatedAfter.IsZero() {
+		query = query.Where("created_at >= ?", filter.CreatedAfter)
+	}
+	if !filter.CreatedBefore.IsZero() {
+		query = query.Where("created_at <= ?", filter.CreatedBefore)
+	}
+	return query
+}
+
+// GetExecutionStartTime returns the earliest state-history execution_start_time.
+func (r *GormPostgresRepository) GetExecutionStartTime(ctx context.Context, executionID string) (*time.Time, error) {
+	var model StateHistoryModel
+	result := r.db.WithContext(ctx).
+		Where("execution_id = ?", executionID).
+		Order("sequence_number ASC").
+		Limit(1).
+		Find(&model)
+
+	if result.Error != nil {
+		return nil, fmt.Errorf("failed to get execution start time: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, fmt.Errorf("no state history found for execution: %s", executionID)
+	}
+
+	return &model.ExecutionStartTime, nil
+}
+
 // FindOrphanedExecutions finds executions that have been RUNNING longer than the specified threshold
 func (r *GormPostgresRepository) FindOrphanedExecutions(ctx context.Context, stateMachineID string, threshold time.Duration) ([]*ExecutionRecord, error) {
 	cutoffTime := time.Now().Add(-threshold)
@@ -1472,4 +1761,108 @@ func (r *GormPostgresRepository) FindOrphanedExecutions(ctx context.Context, sta
 	}
 
 	return executions, nil
+}
+
+func toParallelExecutionModel(record *ParallelExecutionRecord) *ParallelExecutionModel {
+	return &ParallelExecutionModel{
+		ID:              record.ID,
+		ParallelID:      record.ParallelID,
+		ParentExecID:    record.ParentExecID,
+		ParentSMID:      record.ParentSMID,
+		ParentStateName: record.ParentStateName,
+		BranchIndex:     record.BranchIndex,
+		BranchExecID:    record.BranchExecID,
+		BranchSMID:      record.BranchSMID,
+		Status:          record.Status,
+		BranchOutput:    toJSONB(record.BranchOutput),
+		FailurePolicy:   record.FailurePolicy,
+	}
+}
+
+func fromParallelExecutionModel(model *ParallelExecutionModel) *ParallelExecutionRecord {
+	var output interface{}
+	if model.BranchOutput != nil {
+		output = map[string]interface{}(model.BranchOutput)
+		// toJSONB stores values that are not objects as {"$": value}
+		if inner, wrapped := model.BranchOutput["$"]; wrapped && len(model.BranchOutput) == 1 {
+			output = inner
+		}
+	}
+	return &ParallelExecutionRecord{
+		ID:              model.ID,
+		ParallelID:      model.ParallelID,
+		ParentExecID:    model.ParentExecID,
+		ParentSMID:      model.ParentSMID,
+		ParentStateName: model.ParentStateName,
+		BranchIndex:     model.BranchIndex,
+		BranchExecID:    model.BranchExecID,
+		BranchSMID:      model.BranchSMID,
+		Status:          model.Status,
+		BranchOutput:    output,
+		FailurePolicy:   model.FailurePolicy,
+	}
+}
+
+func (r *GormPostgresRepository) SaveParallelExecution(ctx context.Context, record *ParallelExecutionRecord) error {
+	model := toParallelExecutionModel(record)
+	result := r.db.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoNothing: true,
+		}).
+		Create(model)
+	if result.Error != nil {
+		return fmt.Errorf("failed to save parallel execution: %w", result.Error)
+	}
+	return nil
+}
+
+func (r *GormPostgresRepository) GetParallelExecutions(ctx context.Context, parallelID string) ([]*ParallelExecutionRecord, error) {
+	var models []ParallelExecutionModel
+	result := r.db.WithContext(ctx).
+		Where("parallel_id = ?", parallelID).
+		Order("branch_index ASC").
+		Find(&models)
+	if result.Error != nil {
+		return nil, fmt.Errorf("failed to get parallel executions: %w", result.Error)
+	}
+
+	records := make([]*ParallelExecutionRecord, len(models))
+	for i := range models {
+		records[i] = fromParallelExecutionModel(&models[i])
+	}
+	return records, nil
+}
+
+func (r *GormPostgresRepository) UpdateParallelBranchStatus(ctx context.Context, parallelID string, branchIndex int, status string, output interface{}) error {
+	updates := map[string]interface{}{
+		"status":     status,
+		"updated_at": time.Now().UTC(),
+	}
+	if output != nil {
+		updates["branch_output"] = toJSONB(output)
+	}
+
+	result := r.db.WithContext(ctx).
+		Model(&ParallelExecutionModel{}).
+		Where("parallel_id = ? AND branch_index = ? AND status = ?", parallelID, branchIndex, parallelBranchRunning).
+		Updates(updates)
+	if result.Error != nil {
+		return fmt.Errorf("failed to update parallel branch status: %w", result.Error)
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+
+	// Nothing changed: fine if the branch already has a final status.
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&ParallelExecutionModel{}).
+		Where("parallel_id = ? AND branch_index = ?", parallelID, branchIndex).
+		Count(&count).Error; err != nil {
+		return fmt.Errorf("failed to check parallel branch: %w", err)
+	}
+	if count == 0 {
+		return fmt.Errorf("parallel branch not found: parallel_id=%s, branch_index=%d", parallelID, branchIndex)
+	}
+	return nil
 }

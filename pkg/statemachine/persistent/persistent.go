@@ -15,6 +15,7 @@ import (
 	"github.com/hussainpithawala/state-machine-amz-go/internal/states"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/batch"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/execution"
+	"github.com/hussainpithawala/state-machine-amz-go/pkg/parallel"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/queue"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/recovery"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/repository"
@@ -29,12 +30,13 @@ const WAITING = "WAITING"
 
 // StateMachine Persistence.StateMachine represents a state machine with an optional repositoryManager
 type StateMachine struct {
-	statemachine      *statemachine2.StateMachine
-	repositoryManager *repository.Manager
-	stateMachineID    string
-	queueClient       *queue.Client
-	executor          *executor.BaseExecutor // nil = default executor
-	recoveryManager   *recovery.RecoveryManager
+	statemachine         *statemachine2.StateMachine
+	repositoryManager    *repository.Manager
+	stateMachineID       string
+	queueClient          *queue.Client
+	executor             *executor.BaseExecutor // nil = default executor
+	recoveryManager      *recovery.RecoveryManager
+	parallelOrchestrator *parallel.ParallelOrchestrator
 }
 
 // Option allows configuring the state machine
@@ -42,7 +44,7 @@ type Option func(*StateMachine)
 
 // New creates a new state machine with options
 func New(definition []byte, isJson bool, stateMachineId string, manager *repository.Manager) (*StateMachine, error) {
-	sm, err := statemachine2.New(definition, isJson)
+	sm, err := statemachine2.New(definition, isJson, statemachine2.WithAllowMessageStates())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create state machine: %w", err)
 	}
@@ -161,7 +163,19 @@ func (pm *StateMachine) RunExecution(ctx context.Context, input interface{}, exe
 	if input != nil {
 		execCtx.Input = input
 	}
-	currentStateName := execCtx.CurrentState
+	currentStateName := pm.GetStartAt()
+
+	if execCtx.CurrentState != "" {
+		currentStateName = execCtx.CurrentState
+	}
+
+	// Set when a Parallel state's branches have finished. Consumed once: a
+	// workflow may loop back to the same Parallel state and must run it afresh.
+	branchResults := parallelResultsFrom(ctx)
+	if branchResults != nil {
+		// Do not leak them into executions that tasks may start with this context.
+		ctx = context.WithValue(ctx, types.ParallelResultsKey, nil)
+	}
 
 	for {
 		if err := pm.checkContext(ctx, execCtx); err != nil {
@@ -178,12 +192,16 @@ func (pm *StateMachine) RunExecution(ctx context.Context, input interface{}, exe
 
 		history := pm.newStateHistory(currentStateName, state, execCtx)
 
-		// Execute state with panic recovery for unexpected failures
-		output, nextState, err := pm.executeStateWithRecovery(ctx, state, execCtx.Input, currentStateName)
+		output, nextState, err := pm.runState(ctx, state, execCtx, currentStateName, &branchResults)
 
 		// Handle WAITING message state early
 		if pm.isWaitingMessageState(output) {
 			return pm.handleWaitingState(ctx, execCtx, history, output, state, currentStateName)
+		}
+
+		// Handle WAITING parallel state
+		if pm.isWaitingParallelState(output) {
+			return pm.handleWaitingParallelState(ctx, execCtx, history, output, currentStateName)
 		}
 
 		// Finalize history & update execution context
@@ -296,6 +314,103 @@ func (pm *StateMachine) executeStateWithRecovery(ctx context.Context, state stat
 func (pm *StateMachine) isWaitingMessageState(output interface{}) bool {
 	msgResult, ok := output.(*states.MessageStateResult)
 	return ok && msgResult != nil && msgResult.Status == WAITING
+}
+
+// runState executes a state or, for a Parallel state whose branches have
+// finished, completes it with their results. It clears results once used.
+func (pm *StateMachine) runState(ctx context.Context, state states.State, execCtx *execution.Execution, stateName string, results **types.ParallelResults) (output interface{}, nextState *string, err error) {
+	if ps, ok := state.(*states.ParallelState); ok && *results != nil && (*results).StateName == stateName {
+		finished := *results
+		*results = nil
+		return completeParallelState(ps, execCtx.Input, finished)
+	}
+	return pm.executeStateWithRecovery(pm.withParallelMode(ctx, state, execCtx), state, execCtx.Input, stateName)
+}
+
+// withParallelMode makes Parallel states queue their branches as separate
+// executions, instead of running them in-process, if an orchestrator is set.
+func (pm *StateMachine) withParallelMode(ctx context.Context, state states.State, execCtx *execution.Execution) context.Context {
+	if state.GetType() != "Parallel" || pm.parallelOrchestrator == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, types.ParallelModeKey, &types.ParallelMode{
+		IsPersistent: true,
+		ParentExecID: execCtx.ID,
+		ParentSMID:   pm.stateMachineID,
+		Dispatcher:   pm.parallelOrchestrator,
+	})
+}
+
+// completeParallelState finishes a paused Parallel state with its branches' results.
+func completeParallelState(state *states.ParallelState, input interface{}, results *types.ParallelResults) (output interface{}, nextState *string, err error) {
+	if results.Error != "" {
+		return nil, nil, fmt.Errorf("parallel state '%s' failed: %s", results.StateName, results.Error)
+	}
+	return state.CompleteBranches(input, results.Outputs)
+}
+
+func parallelResultsFrom(ctx context.Context) *types.ParallelResults {
+	results, _ := ctx.Value(types.ParallelResultsKey).(*types.ParallelResults)
+	return results
+}
+
+func (pm *StateMachine) isWaitingParallelState(output interface{}) bool {
+	result, ok := output.(*states.ParallelExecutionResult)
+	return ok && result != nil && result.Status == parallel.StatusWaiting
+}
+
+func (pm *StateMachine) handleWaitingParallelState(
+	ctx context.Context,
+	execCtx *execution.Execution,
+	history *execution.StateHistory,
+	output interface{},
+	currentStateName string,
+) (*execution.Execution, error) {
+	history.EndTime = time.Now()
+	history.Output = output
+	history.Status = WAITING
+	execCtx.History = append(execCtx.History, *history)
+	saveHistory(ctx, execCtx, pm, history)
+
+	parallelResult := output.(*states.ParallelExecutionResult)
+
+	correlationID := parallel.CorrelationID(parallelResult.ParallelID)
+	correlationRecord := &repository.MessageCorrelationRecord{
+		ID:                 correlationID,
+		ExecutionID:        execCtx.ID,
+		ExecutionStartTime: &execCtx.StartTime,
+		StateMachineID:     pm.stateMachineID,
+		StateName:          currentStateName,
+		CorrelationKey:     parallel.ParallelCorrelationKey,
+		CorrelationValue:   parallelResult.ParallelID,
+		CreatedAt:          time.Now().Unix(),
+		Status:             WAITING,
+	}
+
+	if err := pm.repositoryManager.SaveMessageCorrelation(ctx, correlationRecord); err != nil {
+		return pm.failParallelState(ctx, execCtx, fmt.Errorf("failed to save parallel correlation: %w", err))
+	}
+
+	execCtx.Status = PAUSED
+	execCtx.CurrentState = currentStateName
+	execCtx.Output = execCtx.Input
+	if err := pm.repositoryManager.SaveExecution(ctx, execCtx); err != nil {
+		return pm.failParallelState(ctx, execCtx, fmt.Errorf("failed to save paused execution: %w", err))
+	}
+
+	// Only now may branches start: the last one to finish resumes this execution.
+	if err := parallelResult.Dispatch(ctx); err != nil {
+		return execCtx, fmt.Errorf("failed to dispatch parallel branches: %w", err)
+	}
+
+	return execCtx, nil
+}
+
+func (pm *StateMachine) failParallelState(ctx context.Context, execCtx *execution.Execution, err error) (*execution.Execution, error) {
+	execCtx.MarkFailed(err)
+	execCtx.EndTime = time.Now()
+	pm.persistExecution(ctx, execCtx)
+	return execCtx, err
 }
 
 func (pm *StateMachine) handleWaitingState(
@@ -492,12 +607,16 @@ func (pm *StateMachine) ResumeExecution(ctx context.Context, execCtx *execution.
 	// Update correlation status
 	correlationID := fmt.Sprintf("corr-%s-%s", execCtx.ID, execCtx.CurrentState)
 
-	if isTimeout {
+	switch {
+	case parallelResultsFrom(ctx) != nil:
+		// The parallel orchestrator has already closed its own correlation.
+		log.Printf("Info: resuming execution %s with parallel branch results\n", execCtx.ID)
+	case isTimeout:
 		// For timeout, update status to TIMEOUT and cancel the correlation
 		if err := pm.repositoryManager.UpdateCorrelationStatus(ctx, correlationID, "TIMEOUT"); err != nil {
 			fmt.Printf("Warning: failed to update correlation status to TIMEOUT: %v\n", err)
 		}
-	} else {
+	default:
 		// For message received, update status to RECEIVED
 		if err := pm.repositoryManager.UpdateCorrelationStatus(ctx, correlationID, "RECEIVED"); err != nil {
 			fmt.Printf("Warning: failed to update correlation status to RECEIVED: %v\n", err)
@@ -519,7 +638,25 @@ func (pm *StateMachine) ResumeExecution(ctx context.Context, execCtx *execution.
 	}
 
 	// Continue execution from the current state and hence use the output of the previous execution as the input
-	return pm.RunExecution(ctx, execCtx.Output, execCtx)
+	result, err := pm.RunExecution(ctx, execCtx.Output, execCtx)
+
+	// This execution may itself be a branch that paused (a Message state or a
+	// nested Parallel state) and has only now finished.
+	if pm.parallelOrchestrator != nil {
+		if sigErr := pm.parallelOrchestrator.SignalResumedExecution(ctx, result, err); sigErr != nil {
+			log.Printf("ERROR: failed to signal parallel branch completion [execution=%s]: %v", result.ID, sigErr)
+		}
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to run execution: %w", err)
+	}
+
+	// FIX: Persist the final execution state (SUCCEEDED or FAILED) to the database!
+	// RunExecution updates the result in memory, but we must save it to the DB.
+	pm.persistExecution(ctx, result)
+
+	return result, nil
 }
 
 // cancelTimeoutTask attempts to cancel a scheduled timeout task
@@ -629,6 +766,37 @@ func (pm *StateMachine) SetQueueClient(client *queue.Client) {
 // GetQueueClient returns the queue client
 func (pm *StateMachine) GetQueueClient() *queue.Client {
 	return pm.queueClient
+}
+
+// SetParallelOrchestrator sets the parallel orchestrator for distributed
+// parallel branch execution.
+func (pm *StateMachine) SetParallelOrchestrator(orch *parallel.ParallelOrchestrator) {
+	pm.parallelOrchestrator = orch
+}
+
+// GetParallelOrchestrator returns the parallel orchestrator.
+func (pm *StateMachine) GetParallelOrchestrator() *parallel.ParallelOrchestrator {
+	return pm.parallelOrchestrator
+}
+
+// SetRedisClient configures the Redis client and initializes the parallel
+// orchestrator. Call this after SetQueueClient for parallel state support.
+func (pm *StateMachine) SetRedisClient(ctx context.Context, rdb *redis.Client) error {
+	if pm.queueClient == nil {
+		return fmt.Errorf("queue client must be set before Redis client")
+	}
+
+	smFactory := func(ctx2 context.Context, smID string, mgr *repository.Manager) (batch.StateMachine, error) {
+		sm, err := NewFromDefnId(ctx2, smID, mgr)
+		return sm, err
+	}
+
+	orch, err := parallel.NewOrchestrator(ctx, rdb, pm.repositoryManager, pm.queueClient, smFactory)
+	if err != nil {
+		return fmt.Errorf("failed to create parallel orchestrator: %w", err)
+	}
+	pm.parallelOrchestrator = orch
+	return nil
 }
 
 // SetRecoveryManager sets the recovery manager for crash-resilient execution

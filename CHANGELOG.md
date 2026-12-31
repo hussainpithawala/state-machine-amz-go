@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.23] - 2027-01-01
+
+### Added
+- **Map state**: run a sub-workflow per array item, with concurrency limits, tolerated failures and item batching
+- **Persistent Parallel state**: opt-in mode that queues each branch as a separate execution, with `FailurePolicy` `WAIT_FOR_ALL` or `FAIL_FAST`
+- **Parallel branch history**: in-process branches record their state history on the parent execution
+- **Repository queries**: `ListStateHistory`, `GetDashboardStats`, `GetDistinctStateStatuses`, `DeleteLinkedExecutions` and `GetExecutionStartTime`
+- **Filters**: `ExecutionID`, `StateName`, `StateStatus`, `SortBy` and `Order` on `ExecutionFilter`; `SortBy` and `Order` on `LinkedExecutionFilter`
+- **JSONPath**: standard `.$` syntax in parameters
+
+### Changed
+- **Breaking**: Go 1.26 or later is required
+- **Breaking**: Task states fail if no handler is registered for their exact `Resource`, or if the execution context is missing
+- **Breaking**: `Fail` states now fail the execution
+- **Breaking**: retry policies use the Amazon States Language defaults (`MaxAttempts` 3, `BackoffRate` 2.0)
+- **Breaking**: `Message` states are only allowed in persistent state machines, or with `WithAllowMessageStates()`
+- **Breaking**: the `Repository` interface has eight new methods
+
+### Fixed
+- In-memory executions passed the original input to every state instead of the previous state's output
+- Resumed executions restarted from `StartAt`, and their final status was not saved
+- Task parameters were expanded twice
+- Retries ignored `IntervalSeconds` and could use the wrong policy; `ErrorEquals` did not match typed or wrapped errors
+- `StartBefore` failed on the raw PostgreSQL backend, and `CountExecutions` ignored filters on GORM
+- `Parallel` and `Fail` states lost fields when converted to JSON
+
+### Security
+- Updated `golang.org/x/text` to v0.41.0 and `github.com/jackc/pgx/v5` to v5.9.2
+
+### Migration Notes
+- **Database**: run `Initialize()` or execute the SQL statements in RELEASE_NOTES_v1.2.23.md to create `parallel_executions`
+- **Upgrading**: see the breaking changes and known limitations in RELEASE_NOTES_v1.2.23.md
+
 ## [1.2.22] - 2026-04-21
 
 ### Added

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const NULL = "null"
@@ -295,6 +295,29 @@ func (ps *PostgresRepository) Initialize(ctx context.Context) error {
 		ON linked_executions(source_execution_id, source_state_machine_id, source_state_name);
 	`
 
+	// Create parallel_executions table (branches of persistent Parallel states)
+	parallelExecutionsSchema := `
+	CREATE TABLE IF NOT EXISTS parallel_executions (
+		id VARCHAR(255) PRIMARY KEY,
+		parallel_id VARCHAR(255) NOT NULL,
+		parent_exec_id VARCHAR(255) NOT NULL,
+		parent_sm_id VARCHAR(255) NOT NULL,
+		parent_state_name VARCHAR(255) NOT NULL,
+		branch_index INTEGER NOT NULL,
+		branch_exec_id VARCHAR(255) NOT NULL,
+		branch_sm_id VARCHAR(255) NOT NULL,
+		status VARCHAR(50) NOT NULL DEFAULT 'RUNNING',
+		branch_output JSONB,
+		failure_policy VARCHAR(50) NOT NULL DEFAULT 'WAIT_FOR_ALL',
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_parallel_id ON parallel_executions(parallel_id);
+	CREATE INDEX IF NOT EXISTS idx_parallel_parent_exec ON parallel_executions(parent_exec_id);
+	CREATE INDEX IF NOT EXISTS idx_parallel_branch_exec ON parallel_executions(branch_exec_id);
+	`
+
 	// Execute all schema creation statements
 	schemas := []string{
 		stateMachinesSchema,
@@ -305,6 +328,7 @@ func (ps *PostgresRepository) Initialize(ctx context.Context) error {
 		statsView,
 		refreshStatsFunction,
 		linkedExecutionsSchema,
+		parallelExecutionsSchema,
 	}
 
 	for i, schema := range schemas {
@@ -1032,7 +1056,21 @@ func (ps *PostgresRepository) buildListExecutionsQuery(filter *ExecutionFilter) 
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-	query += " ORDER BY execution_id, start_time DESC"
+
+	sortColumn := "start_time"
+	if filter != nil {
+		switch filter.SortBy {
+		case "endTime":
+			sortColumn = "end_time"
+		case "status":
+			sortColumn = "status"
+		}
+	}
+	direction := orderDESC
+	if filter != nil && strings.EqualFold(filter.Order, "asc") {
+		direction = orderASC
+	}
+	query += fmt.Sprintf(" ORDER BY execution_id, %s %s", sortColumn, direction)
 
 	// Handle pagination
 	if filter != nil {
@@ -1143,21 +1181,35 @@ func (ps *PostgresRepository) buildExecutionFilters(
 	if !filter.StartAfter.IsZero() {
 		conditions = append(conditions, fmt.Sprintf("start_time >= $%d", argCount))
 		args = append(args, filter.StartAfter)
+		argCount++
 	}
 
 	if !filter.StartBefore.IsZero() {
-		conditions = append(conditions, fmt.Sprintf("start_before <= $%d", argCount))
+		conditions = append(conditions, fmt.Sprintf("start_time <= $%d", argCount))
 		args = append(args, filter.StartBefore)
-		// argCount++
+		argCount++
 	}
 
-	// need to solve this
-	//  if filter.e {
-	//	if metadataJSON, err := json.Marshal(metadataFilter); err == nil {
-	//		conditions = append(conditions, fmt.Sprintf("metadata @> $%d::jsonb", argCount))
-	//		args = append(args, string(metadataJSON))
-	//	}
-	//	}
+	if filter.ExecutionID != "" {
+		conditions = append(conditions, fmt.Sprintf("execution_id = $%d", argCount))
+		args = append(args, filter.ExecutionID)
+		argCount++
+	}
+
+	if filter.StateName != "" || filter.StateStatus != "" {
+		existsSQL := "EXISTS (SELECT 1 FROM state_history sh WHERE sh.execution_id = executions.execution_id AND sh.execution_start_time = executions.start_time"
+		if filter.StateName != "" {
+			existsSQL += fmt.Sprintf(" AND sh.state_name = $%d", argCount)
+			args = append(args, filter.StateName)
+			argCount++
+		}
+		if filter.StateStatus != "" {
+			existsSQL += fmt.Sprintf(" AND sh.status = $%d", argCount)
+			args = append(args, filter.StateStatus)
+		}
+		existsSQL += ")"
+		conditions = append(conditions, existsSQL)
+	}
 
 	return conditions, args
 }
@@ -1463,108 +1515,13 @@ func (ps *PostgresRepository) SaveLinkedExecution(ctx context.Context, linkedExe
 
 // ListLinkedExecutions lists linked executions with filtering and pagination
 func (ps *PostgresRepository) ListLinkedExecutions(ctx context.Context, filter *LinkedExecutionFilter) ([]*LinkedExecutionRecord, error) {
-	var conditions []string
-	var args []interface{}
-	argPos := 1
-
-	// Determine if we need to join with executions table for status filtering
-	needsJoin := filter != nil && filter.SourceExecutionStatus != ""
-
-	// Build WHERE clause
-	if filter != nil {
-		if filter.SourceStateMachineID != "" {
-			conditions = append(conditions, fmt.Sprintf("le.source_state_machine_id = $%d", argPos))
-			args = append(args, filter.SourceStateMachineID)
-			argPos++
-		}
-		if filter.SourceExecutionID != "" {
-			conditions = append(conditions, fmt.Sprintf("le.source_execution_id = $%d", argPos))
-			args = append(args, filter.SourceExecutionID)
-			argPos++
-		}
-		if filter.SourceStateName != "" {
-			conditions = append(conditions, fmt.Sprintf("le.source_state_name = $%d", argPos))
-			args = append(args, filter.SourceStateName)
-			argPos++
-		}
-		if filter.SourceExecutionStatus != "" {
-			conditions = append(conditions, fmt.Sprintf("e.status = $%d", argPos))
-			args = append(args, filter.SourceExecutionStatus)
-			argPos++
-		}
-		if filter.InputTransformerName != "" {
-			conditions = append(conditions, fmt.Sprintf("le.input_transformer_name = $%d", argPos))
-			args = append(args, filter.InputTransformerName)
-			argPos++
-		}
-		if filter.TargetStateMachineName != "" {
-			conditions = append(conditions, fmt.Sprintf("le.target_state_machine_name = $%d", argPos))
-			args = append(args, filter.TargetStateMachineName)
-			argPos++
-		}
-		if filter.TargetExecutionID != "" {
-			conditions = append(conditions, fmt.Sprintf("le.target_execution_id = $%d", argPos))
-			args = append(args, filter.TargetExecutionID)
-			argPos++
-		}
-		if !filter.CreatedAfter.IsZero() {
-			conditions = append(conditions, fmt.Sprintf("le.created_at >= $%d", argPos))
-			args = append(args, filter.CreatedAfter)
-			argPos++
-		}
-		if !filter.CreatedBefore.IsZero() {
-			conditions = append(conditions, fmt.Sprintf("le.created_at <= $%d", argPos))
-			args = append(args, filter.CreatedBefore)
-			argPos++
-		}
-	}
-
-	// Build query
-	var query string
-	if needsJoin {
-		query = `
-			SELECT le.id, le.source_state_machine_id, le.source_execution_id, le.source_state_name,
-				   le.input_transformer_name, le.target_state_machine_name, le.target_execution_id, le.created_at
-			FROM linked_executions le
-			INNER JOIN executions e ON le.source_execution_id = e.execution_id
-		`
-	} else {
-		query = `
-			SELECT id, source_state_machine_id, source_execution_id, source_state_name,
-				   input_transformer_name, target_state_machine_name, target_execution_id, created_at
-			FROM linked_executions le
-		`
-	}
-
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
-	}
-
-	query += " ORDER BY le.created_at DESC"
-
-	// Apply pagination
-	if filter != nil {
-		if filter.Limit > 0 {
-			query += fmt.Sprintf(" LIMIT $%d", argPos)
-			args = append(args, filter.Limit)
-			argPos++
-		}
-		if filter.Offset > 0 {
-			query += fmt.Sprintf(" OFFSET $%d", argPos)
-			args = append(args, filter.Offset)
-		}
-	}
+	query, args := ps.buildLinkedExecutionsQuery(filter)
 
 	rows, err := ps.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list linked executions: %w", err)
 	}
-	defer func(rows *sql.Rows) {
-		err := rows.Close()
-		if err != nil {
-			log.Printf("Failed to close linked executions rows: %v\n", err)
-		}
-	}(rows)
+	defer ps.closeRows(rows)
 
 	var records []*LinkedExecutionRecord
 	for rows.Next() {
@@ -1590,6 +1547,99 @@ func (ps *PostgresRepository) ListLinkedExecutions(ctx context.Context, filter *
 	}
 
 	return records, nil
+}
+
+func (ps *PostgresRepository) buildLinkedExecutionsQuery(filter *LinkedExecutionFilter) (query string, args []interface{}) {
+	var conditions []string
+	argPos := 1
+
+	needsJoin := filter != nil && filter.SourceExecutionStatus != ""
+
+	if filter != nil {
+		argPos = ps.addLinkedExecutionFilterConditions(filter, &conditions, &args, argPos)
+	}
+
+	if needsJoin {
+		query = `
+			SELECT le.id, le.source_state_machine_id, le.source_execution_id, le.source_state_name,
+				   le.input_transformer_name, le.target_state_machine_name, le.target_execution_id, le.created_at
+			FROM linked_executions le
+			INNER JOIN executions e ON le.source_execution_id = e.execution_id
+		`
+	} else {
+		query = `
+			SELECT id, source_state_machine_id, source_execution_id, source_state_name,
+				   input_transformer_name, target_state_machine_name, target_execution_id, created_at
+			FROM linked_executions le
+		`
+	}
+
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	leSortColumn := "le.created_at"
+	if filter != nil {
+		switch filter.SortBy {
+		case "sourceStateMachineId":
+			leSortColumn = "le.source_state_machine_id"
+		case "targetStateMachineName":
+			leSortColumn = "le.target_state_machine_name"
+		}
+	}
+	leDirection := orderDESC
+	if filter != nil && strings.EqualFold(filter.Order, "asc") {
+		leDirection = orderASC
+	}
+	query += fmt.Sprintf(" ORDER BY %s %s", leSortColumn, leDirection)
+
+	if filter != nil {
+		if filter.Limit > 0 {
+			query += fmt.Sprintf(" LIMIT $%d", argPos)
+			args = append(args, filter.Limit)
+			argPos++
+		}
+		if filter.Offset > 0 {
+			query += fmt.Sprintf(" OFFSET $%d", argPos)
+			args = append(args, filter.Offset)
+		}
+	}
+
+	return query, args
+}
+
+func (ps *PostgresRepository) addLinkedExecutionFilterConditions(filter *LinkedExecutionFilter, conditions *[]string, args *[]interface{}, argPos int) int {
+	type filterField struct {
+		value  string
+		column string
+	}
+	fields := []filterField{
+		{filter.SourceStateMachineID, "le.source_state_machine_id = $%d"},
+		{filter.SourceExecutionID, "le.source_execution_id = $%d"},
+		{filter.SourceStateName, "le.source_state_name = $%d"},
+		{filter.SourceExecutionStatus, "e.status = $%d"},
+		{filter.InputTransformerName, "le.input_transformer_name = $%d"},
+		{filter.TargetStateMachineName, "le.target_state_machine_name = $%d"},
+		{filter.TargetExecutionID, "le.target_execution_id = $%d"},
+	}
+	for _, f := range fields {
+		if f.value != "" {
+			*conditions = append(*conditions, fmt.Sprintf(f.column, argPos))
+			*args = append(*args, f.value)
+			argPos++
+		}
+	}
+	if !filter.CreatedAfter.IsZero() {
+		*conditions = append(*conditions, fmt.Sprintf("le.created_at >= $%d", argPos))
+		*args = append(*args, filter.CreatedAfter)
+		argPos++
+	}
+	if !filter.CreatedBefore.IsZero() {
+		*conditions = append(*conditions, fmt.Sprintf("le.created_at <= $%d", argPos))
+		*args = append(*args, filter.CreatedBefore)
+		argPos++
+	}
+	return argPos
 }
 
 // CountLinkedExecutions returns the count of linked executions matching the filter
@@ -1680,9 +1730,16 @@ func (ps *PostgresRepository) ListNonLinkedExecutionsAnyState(ctx context.Contex
 	return ps.executeNonLinkedExecutionsQuery(ctx, query, args)
 }
 
-func (ps *PostgresRepository) buildNonLinkedExecutionsQuery(executionFilter *ExecutionFilter, linkedExecutionFilter *LinkedExecutionFilter) (string, []interface{}) {
+func (ps *PostgresRepository) buildNonLinkedExecutionsQuery(executionFilter *ExecutionFilter, linkedExecutionFilter *LinkedExecutionFilter) (query string, args []interface{}) {
 	builder := newNonLinkedExecutionsQueryBuilder(executionFilter, linkedExecutionFilter)
 	return builder.build()
+}
+
+type nonLinkedExecutionsQueryBuilder struct {
+	linkedFilter *LinkedExecutionFilter
+	execFilter   *ExecutionFilter
+	args         []interface{}
+	argPos       int
 }
 
 func newNonLinkedExecutionsQueryBuilder(executionFilter *ExecutionFilter, linkedExecutionFilter *LinkedExecutionFilter) *nonLinkedExecutionsQueryBuilder {
@@ -1914,14 +1971,7 @@ func (b *nonLinkedExecutionsQueryBuilder) addExecutionCondition(conditions *[]st
 	}
 }
 
-type nonLinkedExecutionsQueryBuilder struct {
-	linkedFilter *LinkedExecutionFilter
-	execFilter   *ExecutionFilter
-	args         []interface{}
-	argPos       int
-}
-
-func (b *nonLinkedExecutionsQueryBuilder) build() (string, []interface{}) {
+func (b *nonLinkedExecutionsQueryBuilder) build() (query string, args []interface{}) {
 	b.argPos = 1
 	b.args = make([]interface{}, 0)
 
@@ -1984,6 +2034,297 @@ func (b *nonLinkedExecutionsQueryBuilder) addStateHistoryFilter(baseQuery string
 	return baseQuery
 }
 
+// ListStateHistory retrieves paginated state history with cursor support.
+func (ps *PostgresRepository) ListStateHistory(ctx context.Context, executionID string, afterSequenceNumber *int, limit int, order string) ([]*StateHistoryRecord, int64, error) {
+	if executionID == "" {
+		return nil, 0, errors.New("execution_id is required")
+	}
+
+	var totalCount int64
+	countQuery := "SELECT COUNT(*) FROM state_history WHERE execution_id = $1"
+	if err := ps.db.QueryRowContext(ctx, countQuery, executionID).Scan(&totalCount); err != nil {
+		return nil, 0, fmt.Errorf("failed to count state history: %w", err)
+	}
+
+	dir := orderASC
+	if strings.EqualFold(order, "desc") {
+		dir = orderDESC
+	}
+
+	query := `
+		SELECT id, execution_id, state_name, state_type, input, output,
+			status, start_time, end_time, error, retry_count, sequence_number, metadata
+		FROM state_history
+		WHERE execution_id = $1
+	`
+	args := []interface{}{executionID}
+	argPos := 2
+
+	if afterSequenceNumber != nil {
+		query += fmt.Sprintf(" AND sequence_number > $%d", argPos)
+		args = append(args, *afterSequenceNumber)
+		argPos++
+	}
+
+	query += fmt.Sprintf(" ORDER BY sequence_number %s", dir)
+
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT $%d", argPos)
+		args = append(args, limit)
+	}
+
+	rows, err := ps.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to query state history: %w", err)
+	}
+	defer ps.closeRows(rows)
+
+	var history []*StateHistoryRecord
+	for rows.Next() {
+		record := &StateHistoryRecord{}
+		var inputJSON, outputJSON, metadataJSON []byte
+		var endTime sql.NullTime
+		var errorStr sql.NullString
+
+		err := rows.Scan(
+			&record.ID, &record.ExecutionID, &record.StateName, &record.StateType,
+			&inputJSON, &outputJSON, &record.Status, &record.StartTime,
+			&endTime, &errorStr, &record.RetryCount, &record.SequenceNumber, &metadataJSON,
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to scan state history: %w", err)
+		}
+
+		if err := record.unmarshalFields(inputJSON, outputJSON, metadataJSON); err != nil {
+			return nil, 0, err
+		}
+		record.setNullableFields(endTime, errorStr)
+
+		history = append(history, record)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("error iterating state history: %w", err)
+	}
+
+	return history, totalCount, nil
+}
+
+// GetDashboardStats returns aggregated dashboard statistics.
+func (ps *PostgresRepository) GetDashboardStats(ctx context.Context) (*DashboardStats, error) {
+	stats := &DashboardStats{}
+
+	// 1. Status counts (30 days)
+	statusRows, err := ps.db.QueryContext(ctx, `
+		SELECT status, COUNT(*) as cnt
+		FROM executions
+		WHERE start_time >= NOW() - INTERVAL '30 days'
+		GROUP BY status
+		HAVING COUNT(*) > 0
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query status counts: %w", err)
+	}
+	defer ps.closeRows(statusRows)
+
+	for statusRows.Next() {
+		var sc StatusCount
+		if err := statusRows.Scan(&sc.Status, &sc.Count); err != nil {
+			return nil, fmt.Errorf("failed to scan status count: %w", err)
+		}
+		stats.StatusCounts = append(stats.StatusCounts, sc)
+	}
+	if err := statusRows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating status counts: %w", err)
+	}
+
+	// 2. Duration stats (7 days, SUCCEEDED only)
+	var avgDur, maxDur, minDur sql.NullFloat64
+	err = ps.db.QueryRowContext(ctx, `
+		SELECT
+			AVG(EXTRACT(EPOCH FROM (end_time - start_time))),
+			MAX(EXTRACT(EPOCH FROM (end_time - start_time))),
+			MIN(EXTRACT(EPOCH FROM (end_time - start_time)))
+		FROM executions
+		WHERE status = 'SUCCEEDED'
+		  AND start_time >= NOW() - INTERVAL '7 days'
+		  AND end_time IS NOT NULL
+	`).Scan(&avgDur, &maxDur, &minDur)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query duration stats: %w", err)
+	}
+	if avgDur.Valid {
+		stats.DurationStats = &DurationStats{
+			AvgDuration: &avgDur.Float64,
+			MaxDuration: &maxDur.Float64,
+			MinDuration: &minDur.Float64,
+		}
+	}
+
+	// 3. Total executions (30 days)
+	err = ps.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM executions
+		WHERE start_time >= NOW() - INTERVAL '30 days'
+	`).Scan(&stats.TotalExecutions)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count total executions: %w", err)
+	}
+
+	// 4. Recent failures
+	stats.RecentFailures, err = ps.queryRecentFailures(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. Total state machines (all time)
+	err = ps.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM state_machines").Scan(&stats.TotalStateMachines)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count state machines: %w", err)
+	}
+
+	// 6. Timestamp
+	err = ps.db.QueryRowContext(ctx, "SELECT NOW()").Scan(&stats.Timestamp)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get timestamp: %w", err)
+	}
+
+	return stats, nil
+}
+
+func (ps *PostgresRepository) queryRecentFailures(ctx context.Context) ([]*DashboardFailure, error) {
+	failRows, err := ps.db.QueryContext(ctx, `
+		SELECT execution_id, state_machine_id, name, status, start_time, current_state, error
+		FROM executions
+		WHERE status = 'FAILED'
+		ORDER BY start_time DESC
+		LIMIT 10
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query recent failures: %w", err)
+	}
+	defer ps.closeRows(failRows)
+
+	var failures []*DashboardFailure
+	for failRows.Next() {
+		f := &DashboardFailure{}
+		var startTime sql.NullTime
+		var errorStr sql.NullString
+		if err := failRows.Scan(&f.ExecutionID, &f.StateMachineID, &f.Name, &f.Status, &startTime, &f.CurrentState, &errorStr); err != nil {
+			return nil, fmt.Errorf("failed to scan failure: %w", err)
+		}
+		if startTime.Valid {
+			f.StartTime = &startTime.Time
+		}
+		if errorStr.Valid {
+			f.Error = errorStr.String
+		}
+		failures = append(failures, f)
+	}
+	if err := failRows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating failures: %w", err)
+	}
+	return failures, nil
+}
+
+// GetDistinctStateStatuses returns distinct (state_name, status) pairs from state_history.
+func (ps *PostgresRepository) GetDistinctStateStatuses(ctx context.Context, stateMachineID string, executionLimit int) ([]*StateStatusPair, error) {
+	query := `
+		SELECT DISTINCT sh.state_name, sh.status
+		FROM state_history sh
+		WHERE sh.execution_id IN (
+			SELECT execution_id
+			FROM executions
+			WHERE state_machine_id = $1
+			ORDER BY start_time DESC
+			LIMIT $2
+		)
+	`
+
+	rows, err := ps.db.QueryContext(ctx, query, stateMachineID, executionLimit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query distinct state statuses: %w", err)
+	}
+	defer ps.closeRows(rows)
+
+	var pairs []*StateStatusPair
+	for rows.Next() {
+		p := &StateStatusPair{}
+		if err := rows.Scan(&p.StateName, &p.Status); err != nil {
+			return nil, fmt.Errorf("failed to scan state status pair: %w", err)
+		}
+		pairs = append(pairs, p)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating state status pairs: %w", err)
+	}
+
+	return pairs, nil
+}
+
+// DeleteLinkedExecutions deletes linked-execution records by IDs or by filter.
+func (ps *PostgresRepository) DeleteLinkedExecutions(ctx context.Context, ids []string, filter *LinkedExecutionFilter) (deleted int64, deletedIDs []string, err error) {
+	if len(ids) == 0 && (filter == nil || *filter == (LinkedExecutionFilter{})) {
+		return 0, nil, fmt.Errorf("refusing wide delete: both ids and filter are empty")
+	}
+
+	if len(ids) > 0 {
+		query := "DELETE FROM linked_executions WHERE id = ANY($1)"
+		result, err := ps.db.ExecContext(ctx, query, pq.Array(ids))
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed to delete linked executions by ids: %w", err)
+		}
+		count, _ := result.RowsAffected()
+		return count, ids, nil
+	}
+
+	// Delete by filter
+	var conditions []string
+	var args []interface{}
+
+	_ = ps.addLinkedExecutionFilterConditions(filter, &conditions, &args, 1)
+
+	query := "DELETE FROM linked_executions le"
+	needsJoin := filter.SourceExecutionStatus != ""
+	if needsJoin {
+		query = "DELETE FROM linked_executions le USING executions e WHERE le.source_execution_id = e.execution_id"
+		if len(conditions) > 0 {
+			query += " AND " + strings.Join(conditions, " AND ")
+		}
+	} else if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	result, err := ps.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to delete linked executions by filter: %w", err)
+	}
+	count, _ := result.RowsAffected()
+	return count, nil, nil
+}
+
+// GetExecutionStartTime returns the earliest state-history execution_start_time.
+func (ps *PostgresRepository) GetExecutionStartTime(ctx context.Context, executionID string) (*time.Time, error) {
+	query := `
+		SELECT execution_start_time
+		FROM state_history
+		WHERE execution_id = $1
+		ORDER BY sequence_number ASC
+		LIMIT 1
+	`
+
+	var t time.Time
+	err := ps.db.QueryRowContext(ctx, query, executionID).Scan(&t)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("no state history found for execution: %s", executionID)
+		}
+		return nil, fmt.Errorf("failed to get execution start time: %w", err)
+	}
+
+	return &t, nil
+}
+
 // FindOrphanedExecutions finds executions that have been RUNNING longer than the specified threshold
 func (ps *PostgresRepository) FindOrphanedExecutions(ctx context.Context, stateMachineID string, threshold time.Duration) ([]*ExecutionRecord, error) {
 	cutoffTime := time.Now().Add(-threshold)
@@ -2034,3 +2375,113 @@ func (ps *PostgresRepository) FindOrphanedExecutions(ctx context.Context, stateM
 }
 
 // The rest of the builder methods as defined above...
+
+// SaveParallelExecution saves a parallel branch record. An existing record is kept.
+func (ps *PostgresRepository) SaveParallelExecution(ctx context.Context, record *ParallelExecutionRecord) error {
+	outputJSON, err := marshalBranchOutput(record.BranchOutput)
+	if err != nil {
+		return err
+	}
+
+	_, err = ps.db.ExecContext(ctx, `
+		INSERT INTO parallel_executions (
+			id, parallel_id, parent_exec_id, parent_sm_id, parent_state_name,
+			branch_index, branch_exec_id, branch_sm_id, status, branch_output, failure_policy
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (id) DO NOTHING`,
+		record.ID, record.ParallelID, record.ParentExecID, record.ParentSMID, record.ParentStateName,
+		record.BranchIndex, record.BranchExecID, record.BranchSMID, record.Status, outputJSON, record.FailurePolicy,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to save parallel execution: %w", err)
+	}
+	return nil
+}
+
+// GetParallelExecutions retrieves all branch records of a parallel execution in branch order.
+func (ps *PostgresRepository) GetParallelExecutions(ctx context.Context, parallelID string) ([]*ParallelExecutionRecord, error) {
+	rows, err := ps.db.QueryContext(ctx, `
+		SELECT id, parallel_id, parent_exec_id, parent_sm_id, parent_state_name,
+			branch_index, branch_exec_id, branch_sm_id, status, branch_output, failure_policy
+		FROM parallel_executions
+		WHERE parallel_id = $1
+		ORDER BY branch_index ASC`, parallelID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get parallel executions: %w", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			log.Printf("Warning: failed to close rows: %v\n", err)
+		}
+	}()
+
+	var records []*ParallelExecutionRecord
+	for rows.Next() {
+		record := &ParallelExecutionRecord{}
+		var outputJSON []byte
+		if err := rows.Scan(
+			&record.ID, &record.ParallelID, &record.ParentExecID, &record.ParentSMID, &record.ParentStateName,
+			&record.BranchIndex, &record.BranchExecID, &record.BranchSMID, &record.Status, &outputJSON, &record.FailurePolicy,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan parallel execution: %w", err)
+		}
+		if len(outputJSON) > 0 {
+			if err := json.Unmarshal(outputJSON, &record.BranchOutput); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal branch output: %w", err)
+			}
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read parallel executions: %w", err)
+	}
+	return records, nil
+}
+
+// UpdateParallelBranchStatus moves a RUNNING branch to a final status and stores
+// its output. A branch that already has a final status is left as is.
+func (ps *PostgresRepository) UpdateParallelBranchStatus(ctx context.Context, parallelID string, branchIndex int, status string, output interface{}) error {
+	outputJSON, err := marshalBranchOutput(output)
+	if err != nil {
+		return err
+	}
+
+	result, err := ps.db.ExecContext(ctx, `
+		UPDATE parallel_executions
+		SET status = $1, branch_output = COALESCE($2::jsonb, branch_output), updated_at = CURRENT_TIMESTAMP
+		WHERE parallel_id = $3 AND branch_index = $4 AND status = $5`,
+		status, outputJSON, parallelID, branchIndex, parallelBranchRunning)
+	if err != nil {
+		return fmt.Errorf("failed to update parallel branch status: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to update parallel branch status: %w", err)
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var exists bool
+	if err := ps.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM parallel_executions WHERE parallel_id = $1 AND branch_index = $2)`,
+		parallelID, branchIndex).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check parallel branch: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("parallel branch not found: parallel_id=%s, branch_index=%d", parallelID, branchIndex)
+	}
+	return nil
+}
+
+// marshalBranchOutput encodes a branch output, mapping nil to SQL NULL.
+func marshalBranchOutput(output interface{}) (sql.NullString, error) {
+	if output == nil {
+		return sql.NullString{}, nil
+	}
+	data, err := json.Marshal(output)
+	if err != nil {
+		return sql.NullString{}, fmt.Errorf("failed to marshal branch output: %w", err)
+	}
+	return sql.NullString{String: string(data), Valid: true}, nil
+}

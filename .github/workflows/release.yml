@@ -18,7 +18,7 @@ on:
         default: false
 
 env:
-  GO_VERSION: '1.24'
+  GO_VERSION: '1.26'
   GOPROXY: 'https://proxy.golang.org,direct'
   GOSUMDB: 'sum.golang.org'
   MODULE_PATH: 'github.com/hussainpithawala/state-machine-amz-go'
@@ -237,7 +237,7 @@ jobs:
             - YAML/JSON state machine definitions
             - PostgreSQL persistence with real-time execution tracking
             - Redis-backed distributed queue (Asynq)
-            - All state types: Task, Parallel, Choice, Wait, Pass, Succeed, Fail, Message
+            - All state types: Task, Parallel, Choice, Wait, Pass, Succeed, Fail, Map, Message
             
             ### 🧪 Testing
             
