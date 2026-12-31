@@ -237,7 +237,7 @@ jobs:
             - YAML/JSON state machine definitions
             - PostgreSQL persistence with real-time execution tracking
             - Redis-backed distributed queue (Asynq)
-            - All state types: Task, Parallel, Choice, Wait, Pass, Succeed, Fail, Message
+            - All state types: Task, Parallel, Choice, Wait, Pass, Succeed, Fail, Map, Message
             
             ### 🧪 Testing
             
