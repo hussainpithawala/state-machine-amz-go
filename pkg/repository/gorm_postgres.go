@@ -1764,10 +1764,6 @@ func (r *GormPostgresRepository) FindOrphanedExecutions(ctx context.Context, sta
 }
 
 func toParallelExecutionModel(record *ParallelExecutionRecord) *ParallelExecutionModel {
-	var output JSONB
-	if m, ok := record.BranchOutput.(map[string]interface{}); ok {
-		output = m
-	}
 	return &ParallelExecutionModel{
 		ID:              record.ID,
 		ParallelID:      record.ParallelID,
@@ -1778,7 +1774,7 @@ func toParallelExecutionModel(record *ParallelExecutionRecord) *ParallelExecutio
 		BranchExecID:    record.BranchExecID,
 		BranchSMID:      record.BranchSMID,
 		Status:          record.Status,
-		BranchOutput:    output,
+		BranchOutput:    toJSONB(record.BranchOutput),
 		FailurePolicy:   record.FailurePolicy,
 	}
 }
@@ -1787,6 +1783,10 @@ func fromParallelExecutionModel(model *ParallelExecutionModel) *ParallelExecutio
 	var output interface{}
 	if model.BranchOutput != nil {
 		output = map[string]interface{}(model.BranchOutput)
+		// toJSONB stores values that are not objects as {"$": value}
+		if inner, wrapped := model.BranchOutput["$"]; wrapped && len(model.BranchOutput) == 1 {
+			output = inner
+		}
 	}
 	return &ParallelExecutionRecord{
 		ID:              model.ID,
@@ -1840,19 +1840,28 @@ func (r *GormPostgresRepository) UpdateParallelBranchStatus(ctx context.Context,
 		"updated_at": time.Now().UTC(),
 	}
 	if output != nil {
-		if m, ok := output.(map[string]interface{}); ok {
-			updates["branch_output"] = JSONB(m)
-		}
+		updates["branch_output"] = toJSONB(output)
 	}
 
 	result := r.db.WithContext(ctx).
 		Model(&ParallelExecutionModel{}).
-		Where("parallel_id = ? AND branch_index = ?", parallelID, branchIndex).
+		Where("parallel_id = ? AND branch_index = ? AND status = ?", parallelID, branchIndex, parallelBranchRunning).
 		Updates(updates)
 	if result.Error != nil {
 		return fmt.Errorf("failed to update parallel branch status: %w", result.Error)
 	}
-	if result.RowsAffected == 0 {
+	if result.RowsAffected > 0 {
+		return nil
+	}
+
+	// Nothing changed: fine if the branch already has a final status.
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&ParallelExecutionModel{}).
+		Where("parallel_id = ? AND branch_index = ?", parallelID, branchIndex).
+		Count(&count).Error; err != nil {
+		return fmt.Errorf("failed to check parallel branch: %w", err)
+	}
+	if count == 0 {
 		return fmt.Errorf("parallel branch not found: parallel_id=%s, branch_index=%d", parallelID, branchIndex)
 	}
 	return nil

@@ -4,6 +4,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -51,8 +52,9 @@ func NewExecutionHandlerWithContext(repositoryManager *repository.Manager, queue
 	}
 }
 
-// SetParallelOrchestrator sets the parallel orchestrator for handling
-// parallel branch completion barriers.
+// SetParallelOrchestrator enables persistent Parallel states: executions run by
+// this handler queue their branches as separate executions, and finished
+// branches resume their parent. Without it, branches run in-process.
 func (h *ExecutionHandler) SetParallelOrchestrator(orch *parallel.ParallelOrchestrator) {
 	h.parallelOrchestrator = orch
 }
@@ -64,17 +66,18 @@ func (h *ExecutionHandler) SetParallelOrchestrator(orch *parallel.ParallelOrches
 // 3. Timeout-triggered executions
 func (h *ExecutionHandler) HandleExecution(ctx context.Context, payload *queue.ExecutionTaskPayload) error {
 	// Load the state machine definition
-	sm, err := persistent.NewFromDefnId(ctx, payload.StateMachineID, h.repositoryManager)
+	sm, err := h.loadStateMachine(ctx, payload.StateMachineID)
 	if err != nil {
-		return fmt.Errorf("failed to load state machine: %w", err)
+		return err
 	}
-
-	// Set queue client for timeout scheduling support
-	sm.SetQueueClient(h.queueClient)
 
 	// Add execution context if available
 	if h.executionContext != nil {
 		ctx = context.WithValue(ctx, types.ExecutionContextKey, h.executionContext)
+	}
+
+	if skipped, err := h.skipAbortedBranch(ctx, payload); skipped {
+		return err
 	}
 
 	// Route to appropriate handler based on execution type
@@ -111,7 +114,7 @@ func (h *ExecutionHandler) handleRegularExecution(ctx context.Context, sm *persi
 				return fmt.Errorf("failed to unmarshal input: %w", err)
 			}
 		} else {
-			input = payload.Input
+			input = parallel.WorkerExtractInput(payload.Input)
 		}
 	}
 
@@ -139,7 +142,8 @@ func (h *ExecutionHandler) handleRegularExecution(ctx context.Context, sm *persi
 
 	// Signal parallel branch completion if this was a parallel branch task
 	if err3 := h.processParallelBarrier(ctx, payload, exec, err); err3 != nil {
-		log.Printf("warn: processParallelBarrier failed: %v", err3)
+		// Fail the task so that the queue retries the signal.
+		return fmt.Errorf("failed to signal parallel branch completion: %w", err3)
 	}
 
 	if err != nil {
@@ -179,25 +183,67 @@ func (h *ExecutionHandler) processBatchBarrier(ctx context.Context, payload *que
 	return nil
 }
 
-// processParallelBarrier signals the parallel orchestrator when a branch
-// execution completes. The orchestrator decrements the barrier and, if this
-// is the last branch, resumes the parent execution.
-func (h *ExecutionHandler) processParallelBarrier(ctx context.Context, payload *queue.ExecutionTaskPayload, exec *execution.Execution, execErr error) error {
-	if h.parallelOrchestrator == nil {
-		return nil
+// loadStateMachine loads a definition and connects it to the queue, for timeouts
+// and persistent Parallel states.
+func (h *ExecutionHandler) loadStateMachine(ctx context.Context, id string) (*persistent.StateMachine, error) {
+	sm, err := persistent.NewFromDefnId(ctx, id, h.repositoryManager)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load state machine: %w", err)
 	}
+	sm.SetQueueClient(h.queueClient)
+	if h.parallelOrchestrator != nil {
+		sm.SetParallelOrchestrator(h.parallelOrchestrator)
+	}
+	return sm, nil
+}
 
+// skipAbortedBranch reports whether the task is a parallel branch that need not
+// start because a FAIL_FAST sibling has already failed.
+func (h *ExecutionHandler) skipAbortedBranch(ctx context.Context, payload *queue.ExecutionTaskPayload) (bool, error) {
+	if h.parallelOrchestrator == nil {
+		return false, nil
+	}
+	meta, ok := parallel.WorkerExtractMeta(payload.Input)
+	if !ok || !h.parallelOrchestrator.IsFailFast(ctx, meta.ParallelID) {
+		return false, nil
+	}
+	log.Printf("info: skipping parallel branch %d of %s: another branch failed", meta.BranchIndex, meta.ParallelID)
+	return true, h.parallelOrchestrator.SignalBranchAborted(ctx, meta)
+}
+
+// processParallelBarrier signals the parallel orchestrator when a branch
+// execution completes. If this was the last branch, the orchestrator resumes
+// the parent execution.
+func (h *ExecutionHandler) processParallelBarrier(ctx context.Context, payload *queue.ExecutionTaskPayload, exec *execution.Execution, execErr error) error {
 	meta, ok := parallel.WorkerExtractMeta(payload.Input)
 	if !ok {
 		return nil
 	}
-
-	var branchOutput interface{}
-	if exec != nil {
-		branchOutput = exec.Output
+	if h.parallelOrchestrator == nil {
+		return fmt.Errorf("received branch %d of %s but no parallel orchestrator is set", meta.BranchIndex, meta.ParallelID)
 	}
 
-	log.Printf("info: parallel branch %d completed for %s", meta.BranchIndex, meta.ParallelID)
+	var status string
+	var branchOutput interface{}
+	if exec != nil {
+		status, branchOutput = exec.Status, exec.Output
+	} else if record, err := h.repositoryManager.GetExecutionByName(ctx, payload.StateMachineID, payload.ExecutionName); err == nil {
+		// The branch did not run because an earlier delivery of this task already
+		// ran it. Signal the outcome of that run, not the duplicate-name error.
+		status, branchOutput = record.Status, record.Output
+		switch {
+		case status == parallel.StatusSucceeded:
+			execErr = nil
+		case record.Error != "":
+			execErr = errors.New(record.Error)
+		}
+	}
+
+	// A branch waiting on a message or on its own branches is not finished. It
+	// signals when it is resumed.
+	if status == persistent.PAUSED {
+		return nil
+	}
 
 	return h.parallelOrchestrator.SignalBranchComplete(ctx, meta, branchOutput, execErr)
 }
@@ -241,13 +287,10 @@ func (h *ExecutionHandler) handleTimeoutExecution(ctx context.Context, sm *persi
 // This is called when a timeout boundary event is triggered
 func (h *ExecutionHandler) HandleTimeout(ctx context.Context, payload *queue.TimeoutTaskPayload) error {
 	// Load the state machine definition
-	sm, err := persistent.NewFromDefnId(ctx, payload.StateMachineID, h.repositoryManager)
+	sm, err := h.loadStateMachine(ctx, payload.StateMachineID)
 	if err != nil {
-		return fmt.Errorf("failed to load state machine: %w", err)
+		return err
 	}
-
-	// Set queue client for timeout scheduling support
-	sm.SetQueueClient(h.queueClient)
 
 	// Add execution context if available
 	if h.executionContext != nil {
@@ -332,7 +375,11 @@ func (h *ExecutionHandler) HandleBatchExecution(ctx context.Context, payload *qu
 				index+1, payload.TaskCount, taskPayload.ExecutionName, taskPayload.SourceExecutionID)
 
 			// Process this individual task using the same logic as regular execution
-			if err := h.processBatchTask(ctx, &taskPayload); err != nil {
+			skipped, err := h.skipAbortedBranch(ctx, &taskPayload)
+			if !skipped {
+				err = h.processBatchTask(ctx, &taskPayload)
+			}
+			if err != nil {
 				log.Printf("Batch task %d/%d failed: ExecutionName=%s, Error=%v",
 					index+1, payload.TaskCount, taskPayload.ExecutionName, err)
 
@@ -369,13 +416,10 @@ func (h *ExecutionHandler) HandleBatchExecution(ctx context.Context, payload *qu
 // processBatchTask processes a single task within a batch execution context
 func (h *ExecutionHandler) processBatchTask(ctx context.Context, payload *queue.ExecutionTaskPayload) error {
 	// Load the state machine definition
-	sm, err := persistent.NewFromDefnId(ctx, payload.StateMachineID, h.repositoryManager)
+	sm, err := h.loadStateMachine(ctx, payload.StateMachineID)
 	if err != nil {
-		return fmt.Errorf("failed to load state machine: %w", err)
+		return err
 	}
-
-	// Set queue client for timeout scheduling support
-	sm.SetQueueClient(h.queueClient)
 
 	// Add execution context if available
 	if h.executionContext != nil {
@@ -416,7 +460,7 @@ func (h *ExecutionHandler) processBatchTask(ctx context.Context, payload *queue.
 				return fmt.Errorf("failed to unmarshal input: %w", err)
 			}
 		} else {
-			input = payload.Input
+			input = parallel.WorkerExtractInput(payload.Input)
 		}
 	}
 
@@ -430,7 +474,7 @@ func (h *ExecutionHandler) processBatchTask(ctx context.Context, payload *queue.
 
 	// Signal parallel branch completion
 	if err3 := h.processParallelBarrier(ctx, payload, exec, err); err3 != nil {
-		log.Printf("warn: processParallelBarrier in batch task failed: %v", err3)
+		return fmt.Errorf("failed to signal parallel branch completion: %w", err3)
 	}
 
 	if err != nil {

@@ -295,6 +295,29 @@ func (ps *PostgresRepository) Initialize(ctx context.Context) error {
 		ON linked_executions(source_execution_id, source_state_machine_id, source_state_name);
 	`
 
+	// Create parallel_executions table (branches of persistent Parallel states)
+	parallelExecutionsSchema := `
+	CREATE TABLE IF NOT EXISTS parallel_executions (
+		id VARCHAR(255) PRIMARY KEY,
+		parallel_id VARCHAR(255) NOT NULL,
+		parent_exec_id VARCHAR(255) NOT NULL,
+		parent_sm_id VARCHAR(255) NOT NULL,
+		parent_state_name VARCHAR(255) NOT NULL,
+		branch_index INTEGER NOT NULL,
+		branch_exec_id VARCHAR(255) NOT NULL,
+		branch_sm_id VARCHAR(255) NOT NULL,
+		status VARCHAR(50) NOT NULL DEFAULT 'RUNNING',
+		branch_output JSONB,
+		failure_policy VARCHAR(50) NOT NULL DEFAULT 'WAIT_FOR_ALL',
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_parallel_id ON parallel_executions(parallel_id);
+	CREATE INDEX IF NOT EXISTS idx_parallel_parent_exec ON parallel_executions(parent_exec_id);
+	CREATE INDEX IF NOT EXISTS idx_parallel_branch_exec ON parallel_executions(branch_exec_id);
+	`
+
 	// Execute all schema creation statements
 	schemas := []string{
 		stateMachinesSchema,
@@ -305,6 +328,7 @@ func (ps *PostgresRepository) Initialize(ctx context.Context) error {
 		statsView,
 		refreshStatsFunction,
 		linkedExecutionsSchema,
+		parallelExecutionsSchema,
 	}
 
 	for i, schema := range schemas {
@@ -2352,14 +2376,112 @@ func (ps *PostgresRepository) FindOrphanedExecutions(ctx context.Context, stateM
 
 // The rest of the builder methods as defined above...
 
-func (ps *PostgresRepository) SaveParallelExecution(_ context.Context, _ *ParallelExecutionRecord) error {
-	return fmt.Errorf("parallel execution not yet implemented for raw postgres repository")
+// SaveParallelExecution saves a parallel branch record. An existing record is kept.
+func (ps *PostgresRepository) SaveParallelExecution(ctx context.Context, record *ParallelExecutionRecord) error {
+	outputJSON, err := marshalBranchOutput(record.BranchOutput)
+	if err != nil {
+		return err
+	}
+
+	_, err = ps.db.ExecContext(ctx, `
+		INSERT INTO parallel_executions (
+			id, parallel_id, parent_exec_id, parent_sm_id, parent_state_name,
+			branch_index, branch_exec_id, branch_sm_id, status, branch_output, failure_policy
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (id) DO NOTHING`,
+		record.ID, record.ParallelID, record.ParentExecID, record.ParentSMID, record.ParentStateName,
+		record.BranchIndex, record.BranchExecID, record.BranchSMID, record.Status, outputJSON, record.FailurePolicy,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to save parallel execution: %w", err)
+	}
+	return nil
 }
 
-func (ps *PostgresRepository) GetParallelExecutions(_ context.Context, _ string) ([]*ParallelExecutionRecord, error) {
-	return nil, fmt.Errorf("parallel execution not yet implemented for raw postgres repository")
+// GetParallelExecutions retrieves all branch records of a parallel execution in branch order.
+func (ps *PostgresRepository) GetParallelExecutions(ctx context.Context, parallelID string) ([]*ParallelExecutionRecord, error) {
+	rows, err := ps.db.QueryContext(ctx, `
+		SELECT id, parallel_id, parent_exec_id, parent_sm_id, parent_state_name,
+			branch_index, branch_exec_id, branch_sm_id, status, branch_output, failure_policy
+		FROM parallel_executions
+		WHERE parallel_id = $1
+		ORDER BY branch_index ASC`, parallelID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get parallel executions: %w", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			log.Printf("Warning: failed to close rows: %v\n", err)
+		}
+	}()
+
+	var records []*ParallelExecutionRecord
+	for rows.Next() {
+		record := &ParallelExecutionRecord{}
+		var outputJSON []byte
+		if err := rows.Scan(
+			&record.ID, &record.ParallelID, &record.ParentExecID, &record.ParentSMID, &record.ParentStateName,
+			&record.BranchIndex, &record.BranchExecID, &record.BranchSMID, &record.Status, &outputJSON, &record.FailurePolicy,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan parallel execution: %w", err)
+		}
+		if len(outputJSON) > 0 {
+			if err := json.Unmarshal(outputJSON, &record.BranchOutput); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal branch output: %w", err)
+			}
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read parallel executions: %w", err)
+	}
+	return records, nil
 }
 
-func (ps *PostgresRepository) UpdateParallelBranchStatus(_ context.Context, _ string, _ int, _ string, _ interface{}) error {
-	return fmt.Errorf("parallel execution not yet implemented for raw postgres repository")
+// UpdateParallelBranchStatus moves a RUNNING branch to a final status and stores
+// its output. A branch that already has a final status is left as is.
+func (ps *PostgresRepository) UpdateParallelBranchStatus(ctx context.Context, parallelID string, branchIndex int, status string, output interface{}) error {
+	outputJSON, err := marshalBranchOutput(output)
+	if err != nil {
+		return err
+	}
+
+	result, err := ps.db.ExecContext(ctx, `
+		UPDATE parallel_executions
+		SET status = $1, branch_output = COALESCE($2::jsonb, branch_output), updated_at = CURRENT_TIMESTAMP
+		WHERE parallel_id = $3 AND branch_index = $4 AND status = $5`,
+		status, outputJSON, parallelID, branchIndex, parallelBranchRunning)
+	if err != nil {
+		return fmt.Errorf("failed to update parallel branch status: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to update parallel branch status: %w", err)
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var exists bool
+	if err := ps.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM parallel_executions WHERE parallel_id = $1 AND branch_index = $2)`,
+		parallelID, branchIndex).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check parallel branch: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("parallel branch not found: parallel_id=%s, branch_index=%d", parallelID, branchIndex)
+	}
+	return nil
+}
+
+// marshalBranchOutput encodes a branch output, mapping nil to SQL NULL.
+func marshalBranchOutput(output interface{}) (sql.NullString, error) {
+	if output == nil {
+		return sql.NullString{}, nil
+	}
+	data, err := json.Marshal(output)
+	if err != nil {
+		return sql.NullString{}, fmt.Errorf("failed to marshal branch output: %w", err)
+	}
+	return sql.NullString{String: string(data), Valid: true}, nil
 }

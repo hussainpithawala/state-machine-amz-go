@@ -18,6 +18,7 @@ A powerful, production-ready state machine implementation for Go that's fully co
 - 🛡️ **Comprehensive Error Handling** - Retry policies, catch blocks, and timeout management
 - ⏱️ **Advanced Control** - Timeouts, heartbeats, and execution tracking
 - 🔄 **All State Types** - Task, Parallel, Choice, Wait, Pass, Succeed, Fail, Map, Message
+- 🔀 **Distributed Parallel Branches** - Run each Parallel branch as its own queued execution (NEW in v1.2.23)
 - 📩 **Message Correlation** - Pause workflows and resume with external asynchronous messages
 - 🔗 **Execution Chaining** - Chain multiple state machines together for complex multi-stage workflows
 - 📦 **Batch Execution** - Execute chained workflows in batch mode with filtering and concurrency control
@@ -33,6 +34,8 @@ A powerful, production-ready state machine implementation for Go that's fully co
 - 🔍 **Type-Checking Operators** - Route workflows based on variable presence and type (`IsPresent`, `IsNull`, `IsString`, etc.) (NEW in v1.2.19)
 
 ## 📦 Installation
+
+Requires Go 1.26 or later.
 
 ```bash
 go get github.com/hussainpithawala/state-machine-amz-go
@@ -105,6 +108,7 @@ import (
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/executor"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/repository"
 	"github.com/hussainpithawala/state-machine-amz-go/pkg/statemachine/persistent"
+	"github.com/hussainpithawala/state-machine-amz-go/pkg/types"
 )
 
 func main() {
@@ -142,11 +146,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 6. Register task handlers
+	// 6. Register task handlers under the exact Resource of each Task state
 	exec := executor.NewBaseExecutor()
-	exec.RegisterGoFunction("process:order", processOrder)
-	exec.RegisterGoFunction("validate:payment", validatePayment)
-	exec.RegisterGoFunction("send:notification", sendNotification)
+	exec.RegisterGoFunction("arn:aws:lambda:::process:order", processOrder)
+	exec.RegisterGoFunction("arn:aws:lambda:::validate:payment", validatePayment)
+	exec.RegisterGoFunction("arn:aws:lambda:::send:notification", sendNotification)
+	ctx = context.WithValue(ctx, types.ExecutionContextKey, executor.NewExecutionContextAdapter(exec))
 
 	// 7. Create execution context
 	execCtx := &execution.Execution{
@@ -196,7 +201,7 @@ func sendNotification(ctx context.Context, input interface{}) (interface{}, erro
 
 ```go
 // List executions with filtering
-filter := &repository.Filter{
+filter := &repository.ExecutionFilter{
 	StateMachineID: "order-workflow-v1",
 	Status:         "SUCCEEDED",
 	Limit:          10,
@@ -250,6 +255,28 @@ ParallelProcessing:
           Resource: "arn:aws:lambda:::check:inventory"
           End: true
   Next: "CombineResults"
+```
+
+Branches run in-process by default. To run each branch as a separate queued execution, set a parallel orchestrator on the worker; `FailurePolicy` can then be `WAIT_FOR_ALL` (default) or `FAIL_FAST`. See the [persistent example](examples/parallel_persistent/main.go).
+</details>
+
+<details>
+<summary><b>Map State</b> - Run a sub-workflow for each item of an array</summary>
+
+```yaml
+ProcessItems:
+  Type: Map
+  ItemsPath: "$.items"
+  MaxConcurrency: 5
+  ItemProcessor:
+    StartAt: ProcessItem
+    States:
+      ProcessItem:
+        Type: Task
+        Resource: "arn:aws:lambda:::process:item"
+        End: true
+  ResultPath: "$.results"
+  Next: "NextState"
 ```
 </details>
 
@@ -621,8 +648,8 @@ for i := 0; i < 1000000; i++ {
 ```go
 // Setup task executor with handlers
 exec := executor.NewBaseExecutor()
-exec.RegisterGoFunction("validate:order", validateOrderHandler)
-exec.RegisterGoFunction("process:payment", processPaymentHandler)
+exec.RegisterGoFunction("arn:aws:lambda:::validate:order", validateOrderHandler)
+exec.RegisterGoFunction("arn:aws:lambda:::process:payment", processPaymentHandler)
 
 // Create execution handler with context
 execAdapter := executor.NewExecutionContextAdapter(exec)
@@ -1120,9 +1147,10 @@ func TestOrderWorkflow(t *testing.T) {
 
 	// Register mock handlers
 	exec := executor.NewBaseExecutor()
-	exec.RegisterGoFunction("process:order", func(ctx context.Context, input interface{}) (interface{}, error) {
+	exec.RegisterGoFunction("arn:aws:lambda:::process:order", func(ctx context.Context, input interface{}) (interface{}, error) {
 		return map[string]interface{}{"success": true}, nil
 	})
+	ctx := context.WithValue(context.Background(), types.ExecutionContextKey, executor.NewExecutionContextAdapter(exec))
 
 	// Execute and assert
 	execCtx := &execution.Execution{
@@ -1132,7 +1160,7 @@ func TestOrderWorkflow(t *testing.T) {
 		Status: "RUNNING",
 	}
 
-	result, err := psm.Execute(context.Background(), execCtx)
+	result, err := psm.Execute(ctx, execCtx)
 	assert.NoError(t, err)
 	assert.Equal(t, repository.StatusSucceeded, result.Status)
 }
@@ -1180,6 +1208,8 @@ Get Execution with History  | 3.2ms     | 2.8ms     | 0.03ms
 - [x] Bulk Orchestration - Large-scale batch operations
 - [x] Orchestrator Registry - App-level orchestrator management
 - [x] Crash-Resilient Recovery - Automatic detection and recovery from crashes (v1.2.14)
+- [x] Map State - Per-item sub-workflows (v1.2.23)
+- [x] Distributed Parallel Branches - Queue each branch as its own execution (v1.2.23)
 - [ ] Visual workflow builder
 - [ ] DynamoDB persistence backend
 - [ ] Web dashboard for monitoring

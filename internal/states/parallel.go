@@ -44,6 +44,10 @@ type ParallelExecutionResult struct {
 	ParallelID    string
 	BranchCount   int
 	BranchExecIDs []string
+
+	// Dispatch queues the prepared branches. The caller must invoke it after
+	// the parent execution has been saved as paused.
+	Dispatch func(context.Context) error `json:"-"`
 }
 
 // Branch represents a single branch in a Parallel state
@@ -62,7 +66,8 @@ type ParallelState struct {
 	ResultSelector map[string]interface{} `json:"ResultSelector,omitempty"`
 	// FailurePolicy controls behavior when a branch fails in persistent mode.
 	// "WAIT_FOR_ALL" (default): all branches complete before parent is resumed.
-	// "FAIL_FAST": parent is resumed with failure as soon as any branch fails.
+	// "FAIL_FAST": parent is resumed with failure as soon as any branch fails;
+	// branches that have not started yet are skipped.
 	FailurePolicy string `json:"FailurePolicy,omitempty"`
 
 	// lastBranchExecutions stores branch execution contexts from the most recent
@@ -232,8 +237,8 @@ func (p *ParallelState) executeExpress(ctx context.Context, input interface{}) (
 	return p.applyOutputProcessing(processor, processedInput, results)
 }
 
-// executePersistent dispatches branches via the queue system for distributed
-// execution. Returns a *ParallelExecutionResult with Status "WAITING" to
+// executePersistent prepares branches for distributed execution via the queue
+// system. Returns a *ParallelExecutionResult with Status "WAITING" to
 // signal the persistent RunExecution loop to pause.
 func (p *ParallelState) executePersistent(ctx context.Context, mode *types.ParallelMode, input interface{}) (result interface{}, nextState *string, err error) {
 	if mode.Dispatcher == nil {
@@ -253,7 +258,7 @@ func (p *ParallelState) executePersistent(ctx context.Context, mode *types.Paral
 
 	parallelID := fmt.Sprintf("parallel-%s-%s-%d", mode.ParentExecID, p.Name, time.Now().UnixNano())
 
-	branchExecIDs, err := mode.Dispatcher.DispatchBranches(
+	branchExecIDs, dispatch, err := mode.Dispatcher.PrepareBranches(
 		ctx,
 		parallelID,
 		mode.ParentExecID,
@@ -264,7 +269,7 @@ func (p *ParallelState) executePersistent(ctx context.Context, mode *types.Paral
 		failurePolicy,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to dispatch parallel branches: %w", err)
+		return nil, nil, fmt.Errorf("failed to prepare parallel branches: %w", err)
 	}
 
 	return &ParallelExecutionResult{
@@ -272,7 +277,19 @@ func (p *ParallelState) executePersistent(ctx context.Context, mode *types.Paral
 		ParallelID:    parallelID,
 		BranchCount:   len(p.Branches),
 		BranchExecIDs: branchExecIDs,
+		Dispatch:      dispatch,
 	}, nil, nil
+}
+
+// CompleteBranches finishes a persistent Parallel state from the outputs of its
+// branches, without running them again. input is the state's original input.
+func (p *ParallelState) CompleteBranches(input interface{}, results []interface{}) (output interface{}, nextState *string, err error) {
+	processor := NewJSONPathProcessor()
+	processedInput, err := processor.ApplyInputPath(input, p.InputPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to apply input path: %w", err)
+	}
+	return p.applyOutputProcessing(processor, processedInput, results)
 }
 
 func (p *ParallelState) executeBranchWithContext(ctx context.Context, branch Branch, input interface{}, branchIndex int) (*BranchExecution, error) {
@@ -364,13 +381,16 @@ func (p *ParallelState) GetLastBranchExecutions() []*BranchExecution {
 
 // MarshalJSON implements custom JSON marshaling
 func (p *ParallelState) MarshalJSON() ([]byte, error) {
-	type Alias ParallelState
-	return json.Marshal(&struct {
-		Type string `json:"Type"`
-		*Alias
+	base := p.BaseState
+	base.Type = "Parallel"
+	return MarshalStateWithBase(base, struct {
+		Branches       []Branch               `json:"Branches"`
+		ResultSelector map[string]interface{} `json:"ResultSelector,omitempty"`
+		FailurePolicy  string                 `json:"FailurePolicy,omitempty"`
 	}{
-		Type:  "Parallel",
-		Alias: (*Alias)(p),
+		Branches:       p.Branches,
+		ResultSelector: p.ResultSelector,
+		FailurePolicy:  p.FailurePolicy,
 	})
 }
 
